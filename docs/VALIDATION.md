@@ -391,3 +391,19 @@ typed request, the approval path and the standing permission are unchanged.
 `ActionConfirmationPresentationTests` cover schema labels, field order, unsafe titles,
 unknown fields and the connection name. The card itself has not been checked on a
 device.
+
+### Service guidance from MCP instructions
+
+Listen now reads a server's MCP `instructions` (`server/discover`, or `initialize` on
+the legacy revision) and passes them as `service_guidance` beside that server's tool
+IDs, as described in [Spoken tool results](TOOL_RESULTS.md#before-a-turn-service-guidance).
+Before, Listen ignored them, so a server's own rules only reached the model through
+tool descriptions or through rules written into Listen. This is the place for the
+media rules that Listen's planner still carries (RubenNunez/listen#15); moving them
+is a separate step that needs a measured comparison first.
+
+`ServiceGuidanceTests` cover discovery on both revisions, caching, unsafe or oversized
+text, a failing discovery and grouping per server. A session test checks that the
+guidance reaches the model beside its tools, that a server without it gets an empty
+list and that guidance alone never calls a tool. No real model was asked; whether
+models follow the guidance better than before is not measured.
