@@ -3,7 +3,7 @@ import Testing
 @testable import Listen
 
 @MainActor @Suite struct VoiceRecognitionFraming {
-    private final class Tape {
+    @MainActor private final class Tape {
         var events: [TranscriptSegment] = []
         var latest: [UInt64: TranscriptSegment] {
             events.reduce(into: [:]) { $0[$1.segmentID] = $1 }
@@ -22,7 +22,7 @@ import Testing
         tape.attach(transport)
         transport.heard("Schalte das Licht rot. Danach warte.", isFinal: false, audioEnd: 0)
         let first = try #require(tape.events.first)
-        #expect(!tape.events.contains(where: \.isFinal))
+        #expect(!tape.events.contains { $0.isFinal })
         transport.heard("Schalte das Licht nicht rot. Danach warte.", isFinal: false, audioEnd: 0)
         let revised = try #require(tape.events.last)
         #expect(revised.segmentID == first.segmentID && revised.revision > first.revision)
