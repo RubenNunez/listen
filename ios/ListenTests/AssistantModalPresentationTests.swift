@@ -10,12 +10,14 @@ import Testing
     @Test func aPendingActionAppearsWithoutNeedingToScrollTheConversation() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         #expect(modal.sheet == .approval(first))
     }
 
     @Test func aSecondTapCannotApproveTheNextQueuedAction() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first, second], active: true)
+        modal.didAppear(.approval(first))
         let decision1 = modal.beginDecision(first, pending: [first, second], active: true)
         #expect(decision1)
         modal.reconcile(pending: [second], active: true)
@@ -31,6 +33,7 @@ import Testing
     @Test func revisedArgumentsMustBeShownAgainBeforeAnyDecision() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         var revision = first
         revision.arguments = ["target": .string("Changed")]
         let decision4 = modal.beginDecision(first, pending: [revision], active: true)
@@ -44,6 +47,7 @@ import Testing
     @Test func aWithdrawnActionClosesWithoutBeingReportedAsAnOwnerDenial() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         modal.reconcile(pending: [], active: true)
         #expect(modal.sheet == nil)
         let decision5 = modal.beginDecision(first, pending: [], active: true)
@@ -56,7 +60,9 @@ import Testing
     @Test func settingsAndApprovalNeverOpenCompetingSheets() {
         var modal = AssistantModalPresentation()
         modal.showSettings(pending: [], active: true)
+        modal.didAppear(.settings)
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         #expect(modal.sheet == .settings)
         modal.dismiss()
         modal.didDismiss(pending: [first], active: true)
@@ -74,6 +80,7 @@ import Testing
     @Test func stoppingDuringDismissalDoesNotReopenAnAction() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         let decision6 = modal.beginDecision(first, pending: [first], active: true)
         #expect(decision6)
         modal.didDismiss(pending: [second], active: false)
@@ -87,6 +94,7 @@ import Testing
     @Test func failedPermissionPersistenceCanPresentTheStillPendingRequestAgain() {
         var modal = AssistantModalPresentation()
         modal.reconcile(pending: [first], active: true)
+        modal.didAppear(.approval(first))
         let decision8 = modal.beginDecision(first, pending: [first], active: true)
         #expect(decision8)
         // The session retains pending on a persistence error. Reopening gives this request
@@ -94,4 +102,17 @@ import Testing
         modal.didDismiss(pending: [first], active: true)
         #expect(modal.sheet == .approval(first))
     }
+    @Test func withdrawalBeforePresentationDoesNotWaitForANonexistentDismissal() {
+        var modal = AssistantModalPresentation()
+        modal.reconcile(pending: [first], active: true)
+        modal.reconcile(pending: [], active: true)
+        #expect(!modal.dismissing)
+        modal.reconcile(pending: [second], active: true)
+        #expect(modal.sheet == .approval(second))
+        // A delayed appearance callback from the old view cannot change the new state.
+        modal.didAppear(.approval(first))
+        modal.reconcile(pending: [], active: true)
+        #expect(!modal.dismissing)
+    }
+
 }

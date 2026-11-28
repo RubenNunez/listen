@@ -10,6 +10,7 @@ struct AssistantActionSheetFixture: View {
                         "description": .string(String(repeating: "Synthetic details. ", count: 80))])
     }
     @State private var decisions: [String] = []
+    @State private var preempted = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -20,7 +21,17 @@ struct AssistantActionSheetFixture: View {
                 Text(decisions.joined(separator: ", ")).accessibilityIdentifier("fixture.decisions")
             }.padding(24)
         }
-        .onChange(of: pending, initial: true) { _, value in modal.reconcile(pending: value, active: true) }
+        .onChange(of: pending, initial: true) { _, value in
+            if !preempted, ProcessInfo.processInfo.arguments.contains("-preemptActionBeforePresentation") {
+                preempted = true
+                modal.reconcile(pending: value, active: true)
+                modal.reconcile(pending: [], active: true)
+                pending = Array(value.dropFirst())
+                modal.reconcile(pending: pending, active: true)
+            } else {
+                modal.reconcile(pending: value, active: true)
+            }
+        }
         .sheet(item: Binding(get: { modal.sheet }, set: { if $0 == nil { modal.dismiss() } }), onDismiss: {
             modal.didDismiss(pending: pending, active: true)
         }) { destination in
@@ -31,6 +42,7 @@ struct AssistantActionSheetFixture: View {
                 .id(request.id)
                 .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                 .interactiveDismissDisabled()
+                .onAppear { modal.didAppear(destination) }
             }
         }
     }

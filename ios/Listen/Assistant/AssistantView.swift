@@ -152,12 +152,14 @@ struct AssistantView: View {
                     choose: { try assistant.chooseVoice($0) }, sample: { assistant.playSample() },
                     models: assistant.configuredModels, tools: assistant.tools.map { $0.capability.rawValue }.sorted(),
                     missingTools: assistant.missing, technicalDetail: assistant.lastToolDetail)
+                .onAppear { modal.didAppear(destination) }
             case .approval(let request):
                 permission(request)
                     .id(request.id)
                     .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                     .presentationDragIndicator(.visible)
                     .interactiveDismissDisabled()
+                    .onAppear { modal.didAppear(destination) }
             }
         }
         .onChange(of: assistant.pending, initial: true) { _, pending in

@@ -2,11 +2,12 @@ import XCTest
 
 /// Only synthetic approval data. This fixture has no action gateway or audio input/output.
 @MainActor final class ActionSheetUITests: XCTestCase {
-    private func launch(largeText: Bool = false) -> XCUIApplication {
+    private func launch(largeText: Bool = false, preempt: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = ProcessInfo.processInfo.environment["LISTEN_UI_TEST_APP_ID"].map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
         app.launchArguments = ["-microphoneOn", "NO", "-recordRuns", "NO", "-assistantActionSheetFixture", UUID().uuidString]
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
+        if preempt { app.launchArguments.append("-preemptActionBeforePresentation") }
         app.launch()
         XCTAssertTrue(app.buttons["assistant.action.allow"].waitForExistence(timeout: 10))
         return app
@@ -34,6 +35,13 @@ import XCTest
     func testAccessibilityTextKeepsBothDecisionsReachable() {
         let app = launch(largeText: true); defer { app.terminate() }
         XCTAssertTrue(app.buttons["assistant.action.allow"].isHittable)
+        XCTAssertTrue(app.buttons["assistant.action.deny"].isHittable)
+    }
+
+    func testWithdrawalBeforePresentationDoesNotBlockTheNextAction() {
+        let app = launch(preempt: true); defer { app.terminate() }
+        XCTAssertTrue(app.descendants(matching: .any)["assistant.action.request.synthetic-2"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["assistant.action.request.synthetic-1"].exists)
         XCTAssertTrue(app.buttons["assistant.action.deny"].isHittable)
     }
 }
