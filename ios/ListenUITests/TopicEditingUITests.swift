@@ -15,7 +15,7 @@ import XCTest
     private func openTopics(_ app: XCUIApplication) {
         XCTAssertTrue(app.buttons["Open topics"].waitForExistence(timeout: 10))
         app.buttons["Open topics"].tap()
-        XCTAssertTrue(app.buttons["New topic"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["New topic"].waitForExistence(timeout: 5), app.debugDescription)
     }
     private func create(_ name: String, in app: XCUIApplication) {
         app.buttons["New topic"].tap()
