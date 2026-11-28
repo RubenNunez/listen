@@ -153,6 +153,9 @@ afterwards, including hostile service speech, invalid title/year data and confli
 or missing playback flags. This follow-up is source-tested and is not deployed in the
 installed build 57.
 
+Superseded on 28 November 2026 (see "Generic confirmation cards" below): labels now come
+from the tool's schema and values stay literal.
+
 Confirmation fields use localized labels and readable language/action values, while
 retaining every supplied field and the exact typed request used for authorization.
 Unknown values remain literal; exact JSON stays under action details. Cancel remains
@@ -366,3 +369,25 @@ The protections of the earlier receipts are kept as generic checks:
 in this step: the explicit domain requirement for Home Assistant's generic on/off
 tools, the confirmation card's field labels and light styling, and the media rules in
 the model instructions. They are tracked in RubenNunez/listen#15.
+
+### Generic confirmation cards
+
+The confirmation card no longer knows any service. It used to translate field names
+such as `season` or `brightness_pct`, values such as language codes and `pause`, and
+it had its own card for Home Assistant lights. Now:
+- the heading is the tool's MCP display title, as before;
+- the line below it names the connection as the owner named it in Settings;
+- each field label is the property's schema `title`, under the same bounds as tool
+  titles (one line, at most 120 characters, no control or format characters);
+  without one, the key is shown;
+- required fields come first in the order the schema declares them, then the rest
+  by key;
+- values are the literal data that will be sent; only empty values, booleans and
+  lists are worded;
+- a call without arguments says so instead of showing an empty card.
+
+A server that wants readable labels or values names them in its schema. The exact
+typed request, the approval path and the standing permission are unchanged.
+`ActionConfirmationPresentationTests` cover schema labels, field order, unsafe titles,
+unknown fields and the connection name. The card itself has not been checked on a
+device.
