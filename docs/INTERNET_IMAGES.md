@@ -25,8 +25,8 @@ verified visual descriptions; image bytes are never included in model input.
 
 ## Data and lifecycle
 
-Only the public search term is sent to the Commons API. Thumbnail requests go to
-Wikimedia's upload host. The clients use ephemeral sessions without cookies,
+Only the query argument is sent to the Commons API; the native client does not send the conversation or recordings. The model chooses the short public search term. Thumbnail requests go to
+Wikimedia's upload and thumbnail hosts. The clients use ephemeral sessions without cookies,
 credential storage or disk caching, bounded response bodies, fixed HTTPS hosts
 and validated redirect targets. Metadata is displayed as bounded literal text.
 Only JPEG, PNG or WebP preview bytes are accepted, with byte and decoded-pixel
