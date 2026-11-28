@@ -17,6 +17,12 @@ struct AssistantModalPresentation {
 
     private(set) var sheet: Destination?
     private(set) var dismissing = false
+    private var appeared = false
+
+    mutating func didAppear(_ destination: Destination) {
+        guard sheet == destination else { return }
+        appeared = true
+    }
 
     mutating func reconcile(pending: [ConversationOperationRequest], active: Bool) {
         guard active else { dismiss(); return }
@@ -38,7 +44,10 @@ struct AssistantModalPresentation {
     mutating func dismiss() {
         guard sheet != nil else { return }
         sheet = nil
-        dismissing = true
+        // A request can be withdrawn before SwiftUI presents it. In that case there is
+        // no visible decision to protect and no dismissal callback to wait for.
+        dismissing = appeared
+        appeared = false
     }
 
     /// The caller still uses the session's existing authorization adapter. This only checks
