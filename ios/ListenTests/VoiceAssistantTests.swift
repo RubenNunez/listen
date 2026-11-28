@@ -1545,11 +1545,14 @@ private actor WorkWireDouble {
         let operation = try #require(session.state.operations.first)
         #expect(operation.state == .dispatched)
         session.receive(ranged(12, "Do not set the synthetic lamp on.", final: true, revision: 2))
-        clock = 2; session.heardQuiet(for: 1)
         #expect(session.state.operation(operation.id)?.state == .dispatched)
         #expect(session.failure?.contains("not undone") == true)
+        // Release before another pause: the intentionally broken baseline must not
+        // strand a second mock continuation when it wrongly dispatches again.
         await wire.releaseResult()
         try await wait { session.state.operation(operation.id)?.state == .succeeded(detail: "Synthetic lamp acknowledged.") }
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<20 { await Task.yield() }
         #expect(await model.inputs.count == 1)
         #expect(await wire.calls == 1)
     }
