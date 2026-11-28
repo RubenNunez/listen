@@ -43,26 +43,7 @@ struct PrepareView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Back to the orb")
             Spacer()
-            Button("History", systemImage: "clock.arrow.circlepath") { showsHistory = true }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .accessibilityHint("Every recorded conversation, to go through again")
-            Button("Systems", systemImage: "point.3.connected.trianglepath.dotted") { showsSystem = true }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .accessibilityHint("The systems Listen can work with, how each is wired, and what it needs")
-            Button("New topic", systemImage: "plus") {
-                editing = EditingTopic(topic: Topic(name: ""), isNew: true)
-            }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            ListenSettingsButton(identifier: "topics.settings") {
-                selectedBeforeSettings = topics.selectedID
-                showsAccount = true
-            }
+            navigationActions
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 8)
@@ -70,101 +51,46 @@ struct PrepareView: View {
         .frame(maxWidth: .infinity)
     }
 
+    @ViewBuilder
+    private var navigationActions: some View {
+        Button("History", systemImage: "clock.arrow.circlepath") { showsHistory = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityHint("Every recorded conversation, to go through again")
+        Button("Systems", systemImage: "point.3.connected.trianglepath.dotted") { showsSystem = true }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityHint("The systems Listen can work with, how each is wired, and what it needs")
+        Button("New topic", systemImage: "plus") {
+            editing = EditingTopic(topic: Topic(name: ""), isNew: true)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        ListenSettingsButton(identifier: "topics.settings") {
+            selectedBeforeSettings = topics.selectedID
+            showsAccount = true
+        }
+    }
+
     private var starting: Bool { model.core.phase == .starting }
 
     var body: some View {
-        VStack(spacing: 0) {
-        navigationBar
-        ScrollViewReader { scroll in
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                Text(showsArchived ? "Archive" : "Topics").font(.largeTitle.weight(.bold))
-                    .padding(.horizontal, CardMetrics.inset)
-                if showsArchived, topics.topics.contains(where: \.archived) {
-                    Text("Archived topics stay in Listen with everything they hold, out of the list. Unarchive one from its menu.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .padding(.horizontal, CardMetrics.inset)
+        NavigationStack {
+            topicPage(archived: false)
+                .navigationTitle("Topics")
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(isPresented: $showsArchived) {
+                    topicPage(archived: true)
+                        .navigationTitle("Archive")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(.visible, for: .navigationBar)
+                        .toolbar {
+                            ToolbarItemGroup(placement: .topBarTrailing) { navigationActions }
+                        }
                 }
-                ForEach(topics.topics.filter { $0.archived == showsArchived }) { topic in
-                    TopicRow(topic: topic, isSelected: topic.id == topics.selectedID && !topic.archived, starting: starting,
-                             systemName: systems.chosen(for: topic).name,
-                             counts: library.topics[topic.id], revision: libraryRevision, canDelete: topics.topics.count > 1) {
-                        topics.select(topic)
-                    } onOpen: {
-                        topics.select(topic)
-                        model.open(topic)
-                    } onStart: {
-                        topics.select(topic)
-                        model.start(topic)
-                    } onReplay: { run in
-                        model.replaying = run
-                    } onArchive: {
-                        withAnimation(.smooth(duration: 0.3)) { topics.setArchived(!topic.archived, topic) }
-                    } onPack: {
-                        packing = topic
-                    } onExport: { run, sound in
-                        exporting = ConversationExport(run: run, topic: TopicSandbox(topic: topic.id).folder, sound: sound)
-                    } onEdit: {
-                        editing = EditingTopic(topic: topic, isNew: false)
-                    } onMemoryCleared: {
-                        libraryRevision += 1
-                    } onDelete: {
-                        topics.delete(topic)
-                    }
-                }
-                // Topics and recordings left by evaluation runs: packed away in one go.
-                let leftoverCount = library.evaluations
-                if leftoverCount > 0 {
-                    Button {
-                        packingEvaluations = true
-                    } label: {
-                        Label("Export evaluation topics · \(leftoverCount)", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.glass)
-                    .padding(.horizontal, CardMetrics.inset)
-                    .padding(.top, 6)
-                    .help("Writes topics made by evaluation runs, with their notes, files and recordings, as files into runs/exports and takes them out of Listen. Nothing is deleted.")
-                }
-                if let packed {
-                    Text(packed).font(.caption).foregroundStyle(.secondary).padding(.horizontal, CardMetrics.inset)
-                }
-                // The archive: topics taken out of the list, still in Listen. Exports are not here.
-                let archived = topics.topics.filter(\.archived).count
-                if showsArchived, archived == 0 {
-                    ContentUnavailableView {
-                        Label("No archived topics", systemImage: "archivebox")
-                    } description: {
-                        Text("Archive a topic from its menu to take it out of the list; it stays in Listen and can come back.")
-                    }
-                    .padding(.vertical, 24)
-                }
-                Button {
-                    withAnimation(.smooth(duration: 0.3)) { showsArchived.toggle() }
-                } label: {
-                    Label(showsArchived ? "Back to topics" : (archived == 0 ? "Archive" : "Archive · \(archived)"),
-                          systemImage: showsArchived ? "chevron.left" : "archivebox")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.glass)
-                .accessibilityIdentifier("topics.archive")
-                .padding(.horizontal, CardMetrics.inset)
-                .padding(.top, 6)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .frame(maxWidth: CardMetrics.column + 40)  // 20 of margin on each side
-            .frame(maxWidth: .infinity)
-        }
-        .onChange(of: createdTopic, initial: true) { _, id in
-            if let id {
-                withAnimation(.smooth(duration: 0.3)) { scroll.scrollTo(id, anchor: .center) }
-            } else {
-                scroll.scrollTo(topics.selectedID, anchor: .center)
-            }
-        }
-        }
-        .scrollIndicators(.hidden)
         }
         .confirmationDialog(
             "Export “\(packing?.name ?? "")” and remove it from Listen?", isPresented: Binding(get: { packing != nil }, set: { if !$0 { packing = nil } }),
@@ -213,6 +139,105 @@ struct PrepareView: View {
             }
         }
     }
+
+    /// Both pages use the same topic rows and callbacks; Archive is a pushed
+    /// destination with the system back button, independent of scroll position.
+    private func topicPage(archived: Bool) -> some View {
+    VStack(spacing: 0) {
+        if !archived { navigationBar }
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if !archived {
+                        Text("Topics").font(.largeTitle.weight(.bold))
+                        .padding(.horizontal, CardMetrics.inset)
+                    }
+                    if archived, topics.topics.contains(where: \.archived) {
+                        Text("Archived topics stay in Listen with everything they hold, out of the list. Unarchive one from its menu.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .padding(.horizontal, CardMetrics.inset)
+                    }
+                    ForEach(topics.topics.filter { $0.archived == archived }) { topic in
+                        TopicRow(topic: topic, isSelected: topic.id == topics.selectedID && !topic.archived, starting: starting,
+                        systemName: systems.chosen(for: topic).name,
+                        counts: library.topics[topic.id], revision: libraryRevision, canDelete: topics.topics.count > 1) {
+                            topics.select(topic)
+                        } onOpen: {
+                            topics.select(topic)
+                            model.open(topic)
+                        } onStart: {
+                            topics.select(topic)
+                            model.start(topic)
+                        } onReplay: { run in
+                            model.replaying = run
+                        } onArchive: {
+                            withAnimation(.smooth(duration: 0.3)) { topics.setArchived(!topic.archived, topic) }
+                        } onPack: {
+                            packing = topic
+                        } onExport: { run, sound in
+                            exporting = ConversationExport(run: run, topic: TopicSandbox(topic: topic.id).folder, sound: sound)
+                        } onEdit: {
+                            editing = EditingTopic(topic: topic, isNew: false)
+                        } onMemoryCleared: {
+                            libraryRevision += 1
+                        } onDelete: {
+                            topics.delete(topic)
+                        }
+                    }
+                    // Topics and recordings left by evaluation runs: packed away in one go.
+                    let leftoverCount = library.evaluations
+                    if leftoverCount > 0 {
+                        Button {
+                            packingEvaluations = true
+                        } label: {
+                            Label("Export evaluation topics · \(leftoverCount)", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.glass)
+                        .padding(.horizontal, CardMetrics.inset)
+                        .padding(.top, 6)
+                        .help("Writes topics made by evaluation runs, with their notes, files and recordings, as files into runs/exports and takes them out of Listen. Nothing is deleted.")
+                    }
+                    if let packed {
+                        Text(packed).font(.caption).foregroundStyle(.secondary).padding(.horizontal, CardMetrics.inset)
+                    }
+                    // The archive: topics taken out of the list, still in Listen. Exports are not here.
+                    let archivedCount = topics.topics.filter(\.archived).count
+                    if archived, archivedCount == 0 {
+                        ContentUnavailableView {
+                            Label("No archived topics", systemImage: "archivebox")
+                        } description: {
+                            Text("Archive a topic from its menu to take it out of the list; it stays in Listen and can come back.")
+                        }
+                        .padding(.vertical, 24)
+                    }
+                    if !archived {
+                        Button { showsArchived = true } label: {
+                            Label(archivedCount == 0 ? "Archive" : "Archive · \(archivedCount)", systemImage: "archivebox")
+                            .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityIdentifier("topics.archive")
+                        .padding(.horizontal, CardMetrics.inset)
+                        .padding(.top, 6)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .frame(maxWidth: CardMetrics.column + 40)  // 20 of margin on each side
+                .frame(maxWidth: .infinity)
+            }
+            .onChange(of: createdTopic, initial: true) { _, id in
+                if let id {
+                    withAnimation(.smooth(duration: 0.3)) { scroll.scrollTo(id, anchor: .center) }
+                } else {
+                    scroll.scrollTo(topics.selectedID, anchor: .center)
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+}
 
     private var startBar: some View {
         VStack(spacing: 10) {
