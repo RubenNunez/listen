@@ -60,10 +60,25 @@ import Testing
     @Test func invalidQueriesNeverReachTheNetwork() async throws {
         let tape = Requests(), reply = try response([])
         let search = WebImageSearch { request in await tape.add(request); return reply }
-        for query in ["", " \n ", String(repeating: "x", count: 201), "search\nnew line", "search\u{0}value"] {
+        for query in ["", " \n ", String(repeating: "x", count: 201), "a" + String(repeating: "\u{301}", count: 10_000), "search\nnew line", "search\u{0}value"] {
             await #expect(throws: WebImageSearch.Failure.invalidQuery) { try await search.search(query: query) }
         }
         #expect(await tape.values.isEmpty)
+    }
+
+    @Test func metadataByteBoundsDoNotSplitOrAdmitOversizedGraphemes() async throws {
+        let giant = "a" + String(repeating: "\u{301}", count: 2000)
+        var noBoundedTitle = page(1); noBoundedTitle["title"] = "File:" + giant
+        var bounded = page(2)
+        bounded["title"] = "File:" + String(repeating: "x" + String(repeating: "\u{301}", count: 8), count: 200)
+        var info = try #require((bounded["imageinfo"] as? [[String: Any]])?.first)
+        info["extmetadata"] = ["Artist": ["value": giant]]; bounded["imageinfo"] = [info]
+        let reply = try response([noBoundedTitle, bounded])
+        let results = try await WebImageSearch { _ in reply }.search(query: "Synthetic")
+        let result = try #require(results.first)
+        #expect(results.count == 1 && !result.title.isEmpty && result.title.utf8.count <= 800)
+        #expect(result.author.isEmpty && result.license.isEmpty)
+        #expect(result.title.allSatisfy { String($0).utf8.count == 17 })
     }
 
     @Test func resultsKeepProviderRankDeduplicateAndLimitToFour() async throws {

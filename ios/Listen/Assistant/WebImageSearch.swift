@@ -29,7 +29,7 @@ struct WebImageSearch: Sendable {
 
     func search(query: String) async throws -> [WebImageResult] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, query.count <= 200,
+        guard !query.isEmpty, query.count <= 200, query.utf8.count <= 1024,
               !query.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw Failure.invalidQuery }
         var url = URLComponents(string: "https://commons.wikimedia.org/w/api.php")!
         url.queryItems = [
@@ -153,7 +153,14 @@ struct WebImageSearch: Sendable {
             $0.properties.generalCategory != .format
                 && (!CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0))
         })
-        return String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(limit))
+        let cleaned = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var result = "", bytes = 0, characters = 0
+        for character in cleaned {
+            let part = String(character), count = part.utf8.count
+            guard characters < limit, bytes + count <= limit * 4 else { break }
+            result += part; bytes += count; characters += 1
+        }
+        return result
     }
 
     private static func fetch(_ request: URLRequest) async throws -> Response {

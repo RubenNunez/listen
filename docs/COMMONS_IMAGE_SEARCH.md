@@ -2,7 +2,7 @@
 
 `WebImageSearch` performs read-only searches of Wikimedia Commons file pages. It
 is not a general Internet image index. The only input is a trimmed search query of
-1–200 characters without control characters. No account, token or subscription is
+1–200 characters and at most 1024 UTF-8 bytes, without control characters. No account, token or subscription is
 required by this adapter.
 
 At most eight file-page candidates are requested and four raster thumbnails are
@@ -10,7 +10,8 @@ returned, in provider search order. Each result includes a Commons file-page
 link, a title, and the author/license metadata reported by Commons. Missing
 attribution fields remain empty; metadata does not independently verify ownership
 or reuse rights. Consult the linked file page for the full attribution and terms.
-Formatted metadata is reduced to bounded literal text, never executed as HTML or
+Formatted metadata is reduced to literal text bounded by both character and UTF-8
+byte counts (without splitting graphemes), never executed as HTML or
 treated as model instructions.
 
 The Foundation transport uses ephemeral sessions without cookies, credential
