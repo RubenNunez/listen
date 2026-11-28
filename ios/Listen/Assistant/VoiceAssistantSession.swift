@@ -1095,6 +1095,13 @@ final class VoiceAssistantSession {
             var searches = 0
             var sources: [URL] = []
             var reusedSources: [URL] = []
+            func retainCitations(from speech: String) {
+                for url in AssistantCitations.reused(in: speech, known: reusableSources)
+                    where sources.count < 8 && !sources.contains(url) {
+                    sources.append(url)
+                    reusedSources.append(url)
+                }
+            }
             defer {
                 if !ownsMainReservation {
                     if let cost { reportedCostUSD += cost }
@@ -1213,16 +1220,10 @@ final class VoiceAssistantSession {
                     VoiceTiming.note("voice_dropped", ["state": active ? "no longer generating" : "inactive", "request_id": response.rawValue])
                     return
                 }
-                // A current reply can explicitly cite a page supplied by an earlier
-                // provider event without making a new search. Preserve that citation,
-                // but never infer a fresh lookup or accept an unknown generated URL.
-                for url in reusableSources where available.isEmpty && sources.count < 8 && !sources.contains(url) && output.contains(url.absoluteString) {
-                    sources.append(url)
-                    reusedSources.append(url)
-                }
                 if available.isEmpty {
                     let reply = try directReply.finish()
                     if refreshAfterObservation(turn, response: response, since: observationVersion, alreadyRefreshed: refreshingObservation) { return }
+                    retainCitations(from: directReply.citationText ?? "")
                     outcome = "completed"
                     appendReply(bufferedDirectSentences + reply.remaining, response: response, started: &streamingStarted)
                     partialReply = nil
@@ -1262,6 +1263,7 @@ final class VoiceAssistantSession {
                     }
                     outcome = "completed"
                     if decision.calls.isEmpty {
+                        retainCitations(from: decision.speech)
                         let speech = searchesWeb ? AssistantReplyText.withoutLinks(decision.speech) : decision.speech
                         history.append(assistantMessage(speech, sources: sources, response: response))
                         say(speech, response: response)
@@ -1868,12 +1870,7 @@ final class VoiceAssistantSession {
     /// A web page a provider cited, if it is one a person can open: http or https, no
     /// credentials in it, of ordinary length. The mark OpenAI adds to its links is left out.
     static func source(_ address: String) -> URL? {
-        guard address.utf8.count <= 2048, var parts = URLComponents(string: address),
-              ["https", "http"].contains(parts.scheme?.lowercased() ?? ""), parts.user == nil, parts.password == nil,
-              parts.host?.isEmpty == false else { return nil }
-        parts.queryItems = parts.queryItems?.filter { $0.name != "utm_source" || $0.value != "openai" }
-        if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
-        return parts.url
+        AssistantCitations.source(address)
     }
 
     private func assistantMessage(_ text: String, sources: [URL], response: ConversationResponseID) -> HarnessValue {

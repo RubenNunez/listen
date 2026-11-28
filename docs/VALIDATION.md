@@ -407,3 +407,30 @@ text, a failing discovery and grouping per server. A session test checks that th
 guidance reaches the model beside its tools, that a server without it gets an empty
 list and that guidance alone never calls a tool. No real model was asked; whether
 models follow the guidance better than before is not measured.
+
+### Media rules from the server: an opt-in measurement
+
+`MediaGuidanceProbe` measures whether real models follow a media server's own rules.
+It is disabled in ordinary test runs. It sends typed synthetic German through the
+native model adapters to a fake media library with one playback tool, and answers an
+English request with an offer of the same episode in German. Five turns check five
+rules: a recommendation plays nothing, "irgendeine Folge" stays broad across seasons,
+an explicit language is passed, an accepted offer is played with exactly the offered
+values, and a later recommendation again plays nothing. The result file states
+whether the build's prompts still contain media rules and whether the server sent its
+instructions, so runs from two branches can be compared. The doc comment of the test
+shows how to run it.
+
+Measured on 28 November 2026 on the Mac (Mac Catalyst test host), three fresh
+conversations each, with the prompts on `main`:
+
+| Listen prompts | Server instructions | Rules met |
+| --- | --- | --- |
+| with media rules | sent | 15 of 15 |
+| with media rules | none | 14 of 15 |
+
+The one miss without server instructions: for "Spiel irgendeine Folge von Demo
+Serie." the model called no tool and said that no episodes were available. Three
+conversations are a small sample; this shows that the probe runs and what it reports,
+not a reliability rate. No device, microphone, speech recognition or voice output was
+involved.
