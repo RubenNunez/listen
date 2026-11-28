@@ -11,11 +11,19 @@ Run from the repository root:
 swift test --package-path ios/Tools/harness-config --scratch-path /tmp/listen-harness-config-build
 ```
 
-The test target also links the actual `SystemConfig.swift`, so migration is
-decoded through the current engine's real settings type. The small
-`LegacyCompilationContext.swift` supplies only the names used by the prompt
-placeholder helper; it is not an engine or a model stub. It is outside the app
-target. This does not replace the complete Mac app tests or a runtime migration.
+The test target also links the actual `SystemConfig.swift`, so non-voice legacy
+migration is decoded through the current engine's settings type. The small
+`LegacyCompilationContext.swift` supplies the prompt-placeholder names and an
+explicitly unavailable voice-configuration boundary. Any non-null legacy `conversation`
+value is rejected by this portable target: it never substitutes voice/model
+defaults or claims to run the app's voice validator. Those configurations require
+the native `ListenTests` suite, which compiles the actual voice configuration and
+catalogue. These compilation-only names are outside the app target.
+
+CI runs this dependency-free package on macOS. A regression also checks that the
+seven shared files remain relative symlinks, so edits to production sources and
+the shared tests cannot silently leave stale package copies behind.
+This does not replace the complete Mac app tests or a runtime migration.
 
 ## Implemented foundation
 
@@ -64,3 +72,7 @@ Evidence, 17 November 2026: 28 Swift Testing tests in four suites passed, includ
 parameterized rejection cases and the real `SystemConfig` decoder. All five
 production core files also passed Swift 6 type checking for arm64 Mac Catalyst
 and arm64 iPhone; XcodeGen was regenerated. This is not a speedup measurement.
+
+28 November 2026: 30 tests in five suites pass after restoring the relative links
+and explicitly refusing voice-bearing inputs in the portable target. Full native
+voice-configuration compatibility remains the app suite's responsibility.

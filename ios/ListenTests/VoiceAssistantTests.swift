@@ -22,6 +22,9 @@ private actor MCPWireDouble {
     func releaseResult() { holdsResult = false; heldResult?.resume(); heldResult = nil }
     var toolError = false
     var wrongID = false
+    /// The server's MCP `instructions`; without them discovery is unsupported, as on many servers.
+    var guidance: String?
+    init(guidance: String? = nil) { self.guidance = guidance }
     func setToolError() { toolError = true }
     func setWrongID() { wrongID = true }
     func send(_ request: URLRequest, id: String?) async throws -> MCPHTTPResponse {
@@ -34,6 +37,9 @@ private actor MCPWireDouble {
         switch method {
         case "initialize": initializeCount += 1; result = .object(["protocolVersion": .string("2025-11-25"), "capabilities": .object(["tools": .object([:])])])
         case "notifications/initialized": return .init(status: 202, headers: [:], data: Data())
+        case "server/discover":
+            guard let guidance else { throw MCPFailure.unsupported }
+            result = .object(["supportedVersions": .array([.string("2026-07-28")]), "capabilities": .object([:]), "ttlMs": .integer(0), "instructions": .string(guidance)])
         case "tools/list":
             result = .object(["tools": .array([.object(["name": .string(syntheticTool.name), "description": .string(syntheticTool.description), "inputSchema": .object(syntheticTool.inputSchema)])])])
         case "tools/call":
@@ -386,7 +392,8 @@ private actor WorkWireDouble {
         let list: HarnessValue = .object(["type": .string("array"), "items": .object([
             "type": .string("string"), "enum": .array([.string("light"), .string("switch")]),
             "maxLength": .integer(6)]), "minItems": .integer(1), "maxItems": .integer(2), "uniqueItems": .bool(true)])
-        var tool = MCPTool(name: "HassTurnOff", description: "Synthetic domain selection.", inputSchema: [
+        // A neutral name: some Home Assistant tool names carry an extra required-domain rule.
+        var tool = MCPTool(name: "set_demo_kinds", description: "Synthetic domain selection.", inputSchema: [
             "type": .string("object"), "properties": .object(["domain": list])])
         try #require(tool.fields != nil)
         #expect(tool.accepts([:]), "an optional list can be omitted")
@@ -1323,8 +1330,8 @@ private actor WorkWireDouble {
         }
         Issue.record("Timed out waiting for a synthetic assistant event")
     }
-    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
-        let wire = MCPWireDouble(), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
+    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, guidance: String? = nil) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
+        let wire = MCPWireDouble(guidance: guidance), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
         let store = MCPStore(file: storeFile ?? FileManager.default.temporaryDirectory.appending(path: "voice-tests-\(UUID())/mcp.json"),
             readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in },
             makeClient: { binding, _ in try MCPClient(endpoint: binding.endpoint, revision: binding.revision, exchange: { try await wire.send($0, id: $1) }) })
@@ -1344,6 +1351,25 @@ private actor WorkWireDouble {
 
     private func heard(_ id: UInt64, _ text: String, final: Bool = false, revision: Int = 1) -> TranscriptSegment {
         TranscriptSegment(segmentID: id, isFinal: final, revision: revision, voice: nil, speaker: .unknown, text: text, startMs: 0, endMs: 0)
+    }
+
+    @Test func serviceGuidanceReachesTheModelBesideItsTools() async throws {
+        let rule = "Synthetic service: the lamp accepts only on true or false."
+        for guidance in [rule, nil] {
+            let (session, model, _, wire) = try setup(guidance: guidance)
+            defer { session.stop() }
+            await model.configure(output: #"{"calls":[],"speech":"It can be switched."}"#)
+            try await wait { session.ready }
+            session.submit("Can the lamp be switched?")
+            try await wait { !session.thinking }
+            let inputs = await model.inputs.compactMap { try? JSONDecoder().decode(HarnessValue.self, from: Data($0.utf8)).object }
+            let reply = try #require(inputs.first { $0["tools"] != nil && $0["tools"] != .array([]) })
+            let expected: HarnessValue = guidance.map { .array([.object(["tools": .array([.string("home.light")]), "instructions": .string($0)])]) } ?? .array([])
+            #expect(reply["service_guidance"] == expected)
+            #expect(await wire.methods.filter { $0 == "server/discover" }.count == 1)
+            #expect(await model.instructions.contains { $0.contains("service_guidance") })
+            #expect(await wire.calls == 0, "guidance never starts a tool")
+        }
     }
 
     @Test func workingContextRetainsEarlierConstraintsWithoutExtraModelCalls() async throws {
@@ -1586,6 +1612,14 @@ private actor WorkWireDouble {
         try await Task.sleep(for: .milliseconds(30))
         #expect(speaker.spoken.isEmpty)
         await model.emit(#"","calls":[{"tool":"home.light","arguments":{"on":true}}]}"#)
+        await model.finish()
+        // The duplicate `calls` key rejects the whole decision. Listen asks once for a fresh
+        // one; when that is invalid too, the turn fails without speaking or proposing anything.
+        for _ in 0..<300 {
+            if await model.inputs.count == 2, await model.waitingForCompletion { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await model.inputs.last?.contains("rejected_model_output") == true)
         await model.finish()
         try await wait { session.failure != nil }
         #expect(speaker.spoken.isEmpty && session.pending.isEmpty)

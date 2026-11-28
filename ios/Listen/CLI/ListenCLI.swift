@@ -113,6 +113,9 @@ import UIKit
     func start() throws {
         switch options.command {
         case .help: emit(["type": "help", "text": CLIArguments.help], human: CLIArguments.help); exit(0)
+        case .diagnostics:
+            let report = CLIDiagnostics()
+            emit(report.fields, human: report.summary); exit(0)
         case .paths: paths(); exit(0)
         case .topics: topics(); exit(0)
         case .recordings: try recordings(); exit(0)

@@ -53,6 +53,33 @@ German sentences exist for every status as well.
 - **What the text never does:** it grants no permission, confirms no pending action, starts no tool and triggers no retry. Confirmation of actions stays with Listen's own permission flow. A follow-up such as "yes, start the alternative" is a new request that goes through that flow.
 - **Results outside the contract:** Listen says "The service has responded. Details are available in the app." for a success and "The service reported an error. Check the details." for a failure. The full result stays available to the model and in the app, as before.
 
+## Before a turn: service guidance
+
+MCP lets a server describe how to use its tools: `instructions` in the result of
+`server/discover` (current revision) or `initialize` (legacy revision). Listen reads
+it once per session and gives it to the model as `service_guidance`, next to the tool
+IDs of that server only. This is where service rules belong, for example how a media
+server maps "any episode" to its arguments, or which target words a home server
+accepts. Listen's own instructions stay general.
+
+- At most 4096 bytes of plain text. Line breaks and tabs are kept; longer text or
+  text with control or format characters is dropped, not cut.
+- A missing or failed discovery changes nothing; the tools stay available. Discovery
+  waits at most five seconds.
+- The model treats it like tool descriptions: untrusted data that helps choose tools
+  and arguments. It never adds a request, grants a permission or overrides the
+  owner's or the user's instructions, and it does not apply to other servers' tools.
+- When a turn withholds tools, it withholds the guidance too.
+
+## Before a call: the confirmation card
+
+When an action needs the owner's confirmation, Listen shows what the server declared
+about the tool, again without service knowledge: the tool's display title (`title`,
+then `annotations.title`, then `name`), the connection name the owner chose, and each
+argument labelled with its property's schema `title` (or its key). Values are shown
+as the literal data that will be sent. A server that wants readable labels writes them
+into its schema. Display metadata never decides a permission.
+
 Listen cannot verify that a service's sentence is true. It trusts the servers the owner
 connected only as far as their own reports; the status and the `isError` flag bound what
 those reports can claim.

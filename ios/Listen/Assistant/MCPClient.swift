@@ -105,6 +105,8 @@ actor MCPClient {
     private let exchange: Exchange
     private var legacySession: String?
     private var initialized = false
+    private var guidance: String?
+    private var discovered = false
 
     static func validEndpoint(_ url: URL) -> Bool {
         guard url.user == nil, url.password == nil, url.fragment == nil, url.query == nil,
@@ -152,7 +154,8 @@ actor MCPClient {
         }
         var body: [String: HarnessValue] = ["jsonrpc": .string("2.0"), "method": .string(method), "params": .object(params)]
         if let id { body["id"] = .string(id) }
-        var request = URLRequest(url: endpoint, timeoutInterval: method == "tools/call" ? 180 : 25)
+        // Discovery is optional, so a slow answer must not hold up the session's tools.
+        var request = URLRequest(url: endpoint, timeoutInterval: method == "tools/call" ? 180 : method == "server/discover" ? 5 : 25)
         request.httpMethod = "POST"
         request.httpBody = try JSONEncoder().encode(body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -190,7 +193,33 @@ actor MCPClient {
         ])
         guard result.object?["protocolVersion"] == .string(revision.rawValue) else { throw MCPFailure.unsupported }
         _ = try await rpc("notifications/initialized", notification: true)
+        guidance = Self.guidance(result.object?["instructions"])
         initialized = true
+    }
+
+    /// The server's own guidance for using its tools (MCP `instructions`: `server/discover`
+    /// in the current revision, `initialize` in the legacy one), or nothing. It is optional:
+    /// a server without it, or a failed discovery, leaves its tools unchanged.
+    func instructions() async -> String? {
+        switch revision {
+        case .legacy: try? await prepare()
+        case .current:
+            if !discovered {
+                discovered = true
+                guidance = (try? await rpc("server/discover")).flatMap { Self.guidance($0.object?["instructions"]) }
+            }
+        }
+        return guidance
+    }
+
+    /// Bounded plain text. Too long or with hidden characters, it is dropped rather than
+    /// cut, because a shortened rule can mean something else.
+    static func guidance(_ value: HarnessValue?) -> String? {
+        guard let raw = value?.string else { return nil }
+        let text = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= 4096,
+              text.unicodeScalars.allSatisfy({ $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return text
     }
 
     func listTools() async throws -> [MCPTool] {

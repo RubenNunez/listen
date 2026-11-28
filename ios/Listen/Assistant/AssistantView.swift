@@ -202,8 +202,8 @@ struct AssistantView: View {
     }
 
     private func permission(_ request: ConversationOperationRequest) -> some View {
-        AssistantPermissionCard(request: request,
-            tool: assistant.tools.first { $0.capability == request.capability }?.descriptor,
+        let bound = assistant.tools.first { $0.capability == request.capability }
+        return AssistantPermissionCard(request: request, tool: bound?.descriptor, service: bound?.binding?.name,
             language: assistant.language,
             allow: { remember in assistant.decide(request, allow: true, alwaysAllow: remember) }, deny: { assistant.decide(request, allow: false) })
     }
@@ -258,6 +258,8 @@ struct AssistantView: View {
 private struct AssistantPermissionCard: View {
     let request: ConversationOperationRequest
     let tool: MCPTool?
+    /// The owner's name for the connection that runs the tool.
+    let service: String?
     let language: Language
     let allow: (Bool) -> Void
     let deny: () -> Void
@@ -265,38 +267,16 @@ private struct AssistantPermissionCard: View {
     @State private var alwaysAllow = false
 
     private var german: Bool { language == .de }
-    private var light: Bool {
-        ["HassTurnOn", "HassTurnOff"].contains(tool?.name ?? "") && request.arguments["domain"] == .array([.string("light")])
-            && Set(request.arguments.keys).isSubset(of: ["name", "area", "floor", "domain", "device_class"])
-    }
-    private var turningOff: Bool { tool?.name == "HassTurnOff" }
-    private var title: String {
-        guard light else { return ActionConfirmationPresentation.heading(for: tool, language: language) }
-        return turningOff ? (german ? "Lichter ausschalten?" : "Switch off the lights?")
-            : (german ? "Lichter einschalten?" : "Switch on the lights?")
-    }
-    private var target: String {
-        let names = ["name", "area", "floor", "device_class"]
-        let named = names.compactMap { key -> String? in
-            guard let value = request.arguments[key] else { return nil }
-            let label: String
-            switch key {
-            case "name": label = german ? "Licht" : "Light"
-            case "area": label = german ? "Bereich" : "Area"
-            case "floor": label = german ? "Etage" : "Floor"
-            default: label = german ? "Geräteklasse" : "Device class"
-            }
-            return "\(label): \(ActionConfirmationPresentation.value(value, field: key, language: language))"
-        }
-        if !named.isEmpty { return named.joined(separator: " · ") }
-        return light ? (german ? "Alle Lichter" : "All lights")
-            : (german ? "Prüfe Ziel und Einstellungen." : "Check the target and settings.")
+    private var title: String { ActionConfirmationPresentation.heading(for: tool, language: language) }
+    private var target: String { ActionConfirmationPresentation.service(service, language: language) }
+    private var fields: [ActionConfirmationPresentation.Field] {
+        ActionConfirmationPresentation.fields(request.arguments, tool: tool, language: language)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: light ? (turningOff ? "lightbulb.slash" : "lightbulb") : "checkmark.shield")
+                Image(systemName: "checkmark.shield")
                     .font(.system(size: 21, weight: .medium))
                     .frame(width: 48, height: 48)
                     .background(.primary.opacity(0.06), in: .rect(cornerRadius: 15))
@@ -309,17 +289,18 @@ private struct AssistantPermissionCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if !light {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(ActionConfirmationPresentation.fields(request.arguments, language: language)) { field in
-                        LabeledContent {
-                            Text(verbatim: field.value).multilineTextAlignment(.trailing)
-                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        } label: {
-                            Text(verbatim: field.label).foregroundStyle(.secondary)
-                        }
-                        .font(.subheadline)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(fields) { field in
+                    LabeledContent {
+                        Text(verbatim: field.value).multilineTextAlignment(.trailing)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    } label: {
+                        Text(verbatim: field.label).foregroundStyle(.secondary)
                     }
+                    .font(.subheadline)
+                }
+                if fields.isEmpty {
+                    Text(german ? "Ohne Angaben" : "No arguments").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             Text(german ? "Zum Ändern abbrechen und die Anfrage neu formulieren." : "Cancel to change the request.")
@@ -355,8 +336,7 @@ private struct AssistantPermissionCard: View {
                 .accessibilityHint(german ? "Führt die Aktion nicht aus. Du kannst die Anfrage anschließend ändern."
                                          : "Does not run the action. You can then change the request.")
                 Button { allow(alwaysAllow) } label: {
-                    Text(light ? (turningOff ? (german ? "Ausschalten" : "Switch off") : (german ? "Einschalten" : "Switch on"))
-                         : (german ? "Bestätigen" : "Confirm"))
+                    Text(german ? "Bestätigen" : "Confirm")
                         .frame(maxWidth: .infinity, minHeight: 28)
                 }
                 .listenPrimaryAction().accessibilityIdentifier("assistant.action.allow")
