@@ -12,6 +12,9 @@ struct AssistantActionSheetFixture: View {
     @State private var decisions: [String] = []
     @State private var preempted = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    private var fixtureTypeSize: DynamicTypeSize {
+        ProcessInfo.processInfo.arguments.contains("UICTContentSizeCategoryAccessibilityXXXL") ? .accessibility5 : typeSize
+    }
 
     var body: some View {
         ScrollView {
@@ -40,7 +43,8 @@ struct AssistantActionSheetFixture: View {
                     allow: { remember in decide(request, allow: true, remember: remember) },
                     deny: { decide(request, allow: false, remember: false) })
                 .id(request.id)
-                .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+                .environment(\.dynamicTypeSize, fixtureTypeSize)
+                .presentationDetents(fixtureTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                 .interactiveDismissDisabled()
                 .onAppear { modal.didAppear(destination) }
             }
