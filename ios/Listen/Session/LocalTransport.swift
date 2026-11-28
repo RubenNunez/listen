@@ -16,6 +16,7 @@ import Speech
 /// target phone are unobserved.
 @MainActor
 final class LocalTransport: Transport {
+    enum Framing { case sentences, utterance }
     var onEvent: ((TransportEvent) -> Void)?
 
     private let language: Language
@@ -130,10 +131,15 @@ final class LocalTransport: Transport {
 
     /// Terms the topic's files name, given to Apple's recogniser as words to expect.
     private let expected: [String]
+    private let reportingOptions: Set<SpeechTranscriber.ReportingOption>
+    private let framing: Framing
 
     init(language: Language, refiner: (any SegmentRefiner)? = nil, answers: AnswerEngine? = nil, speakerWindowSeconds: Double = 600,
-         expected: [String] = []) {
+         expected: [String] = [], framing: Framing = .sentences,
+         reportingOptions: Set<SpeechTranscriber.ReportingOption> = [.volatileResults, .fastResults]) {
         self.expected = expected
+        self.reportingOptions = reportingOptions
+        self.framing = framing
         windowSeconds = max(30, speakerWindowSeconds)
         historySeconds = max(30, speakerWindowSeconds) + 30
         self.language = language
@@ -250,7 +256,7 @@ final class LocalTransport: Transport {
                     throw CocoaError(.featureUnsupported)
                 }
                 let transcriber = SpeechTranscriber(
-                    locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults],
+                    locale: locale, transcriptionOptions: [], reportingOptions: reportingOptions,
                     attributeOptions: [.audioTimeRange])
                 if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                     print("[Listen] downloading speech model for \(locale.identifier)")
@@ -314,7 +320,7 @@ final class LocalTransport: Transport {
     /// feed shows one line per sentence and later stages can start early. The
     /// price: if the recogniser later revises a sentence already passed on,
     /// that revision is not shown.
-    private func heard(_ text: String, isFinal: Bool, marks: [(characters: Int, end: Double)] = [], audioEnd: Double) {
+    func heard(_ text: String, isFinal: Bool, marks: [(characters: Int, end: Double)] = [], audioEnd: Double) {
         let (complete, rest) = Self.sentences(in: text)
         let ends = Self.sentenceEnds(in: text)
         // Word timings only come with the final result after a long pause. Until
