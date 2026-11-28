@@ -1499,6 +1499,7 @@ private actor WorkWireDouble {
         clock = 2; session.heardQuiet(for: 1)
         await model.finish()
         try await wait { !session.thinking }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
         #expect(await model.inputs.count == 1)
         #expect(await wire.calls == 0)
         #expect(session.failure?.contains("recognizer changed") == true)
@@ -1525,6 +1526,7 @@ private actor WorkWireDouble {
         session.decide(pending, allow: true) // A stale UI callback cannot dispatch it.
         clock = 2; session.heardQuiet(for: 1)
         for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
         #expect(await model.inputs.count == 1)
         #expect(await wire.calls == 0)
         #expect(!events.contains { $0.0 == "voice_operation" && $0.1["state"] as? String == "owner_denied" })
@@ -1553,6 +1555,7 @@ private actor WorkWireDouble {
         try await wait { session.state.operation(operation.id)?.state == .succeeded(detail: "Synthetic lamp acknowledged.") }
         clock = 2; session.heardQuiet(for: 1)
         for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
         #expect(await model.inputs.count == 1)
         #expect(await wire.calls == 1)
     }
