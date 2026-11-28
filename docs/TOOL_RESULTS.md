@@ -53,6 +53,15 @@ German sentences exist for every status as well.
 - **What the text never does:** it grants no permission, confirms no pending action, starts no tool and triggers no retry. Confirmation of actions stays with Listen's own permission flow. A follow-up such as "yes, start the alternative" is a new request that goes through that flow.
 - **Results outside the contract:** Listen says "The service has responded. Details are available in the app." for a success and "The service reported an error. Check the details." for a failure. The full result stays available to the model and in the app, as before.
 
+## Before a call: the confirmation card
+
+When an action needs the owner's confirmation, Listen shows what the server declared
+about the tool, again without service knowledge: the tool's display title (`title`,
+then `annotations.title`, then `name`), the connection name the owner chose, and each
+argument labelled with its property's schema `title` (or its key). Values are shown
+as the literal data that will be sent. A server that wants readable labels writes them
+into its schema. Display metadata never decides a permission.
+
 Listen cannot verify that a service's sentence is true. It trusts the servers the owner
 connected only as far as their own reports; the status and the `isError` flag bound what
 those reports can claim.

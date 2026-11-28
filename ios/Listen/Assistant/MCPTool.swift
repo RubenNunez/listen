@@ -16,7 +16,8 @@ struct MCPTool: Codable, Equatable, Sendable {
         Self.displayLabel(title) ?? Self.displayLabel(annotations?.title) ?? Self.displayLabel(name) ?? "Tool"
     }
 
-    private static func displayLabel(_ raw: String?) -> String? {
+    /// A bounded single-line label, or nothing. Shown as literal text, never as markup.
+    static func displayLabel(_ raw: String?) -> String? {
         guard let raw, raw.utf8.count <= 512, raw.count <= 120,
               raw.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
