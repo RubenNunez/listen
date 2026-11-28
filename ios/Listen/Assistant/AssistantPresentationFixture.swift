@@ -4,6 +4,7 @@ import SwiftUI
 /// An isolated rendering fixture. No physical input, model, provider, files or playback.
 @MainActor struct AssistantPresentationFixture: View, Identifiable {
     let id: UUID
+    var actionSheet = false
     @State private var model: SessionModel
     @State private var assistant: VoiceAssistantSession
 
@@ -23,12 +24,17 @@ import SwiftUI
 
     static func requested() -> Self? {
         let args = ProcessInfo.processInfo.arguments
-        guard let at = args.firstIndex(of: "-assistantPresentationFixture"), args.indices.contains(at + 1),
+        guard let at = args.firstIndex(where: { ["-assistantPresentationFixture", "-assistantActionSheetFixture"].contains($0) }), args.indices.contains(at + 1),
               let id = UUID(uuidString: args[at + 1]) else { return nil }
-        return Self(id: id)
+        var fixture = Self(id: id)
+        fixture.actionSheet = args[at] == "-assistantActionSheetFixture"
+        return fixture
     }
 
     var body: some View {
+        if actionSheet {
+            AssistantActionSheetFixture()
+        } else {
         AssistantView(model: model, assistant: assistant)
             .task {
                 assistant.start()
@@ -36,6 +42,7 @@ import SwiftUI
                 assistant.submit("Synthetic rendering input")
             }
             .onDisappear { assistant.stop() }
+        }
     }
 }
 
