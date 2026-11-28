@@ -387,7 +387,8 @@ private actor WorkWireDouble {
         let list: HarnessValue = .object(["type": .string("array"), "items": .object([
             "type": .string("string"), "enum": .array([.string("light"), .string("switch")]),
             "maxLength": .integer(6)]), "minItems": .integer(1), "maxItems": .integer(2), "uniqueItems": .bool(true)])
-        var tool = MCPTool(name: "HassTurnOff", description: "Synthetic domain selection.", inputSchema: [
+        // A neutral name: some Home Assistant tool names carry an extra required-domain rule.
+        var tool = MCPTool(name: "set_demo_kinds", description: "Synthetic domain selection.", inputSchema: [
             "type": .string("object"), "properties": .object(["domain": list])])
         try #require(tool.fields != nil)
         #expect(tool.accepts([:]), "an optional list can be omitted")
@@ -1523,6 +1524,14 @@ private actor WorkWireDouble {
         try await Task.sleep(for: .milliseconds(30))
         #expect(speaker.spoken.isEmpty)
         await model.emit(#"","calls":[{"tool":"home.light","arguments":{"on":true}}]}"#)
+        await model.finish()
+        // The duplicate `calls` key rejects the whole decision. Listen asks once for a fresh
+        // one; when that is invalid too, the turn fails without speaking or proposing anything.
+        for _ in 0..<300 {
+            if await model.inputs.count == 2, await model.waitingForCompletion { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await model.inputs.last?.contains("rejected_model_output") == true)
         await model.finish()
         try await wait { session.failure != nil }
         #expect(speaker.spoken.isEmpty && session.pending.isEmpty)

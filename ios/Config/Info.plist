@@ -66,6 +66,10 @@
 	<true/>
 	<key>ListenCommandLineVersion</key>
 	<integer>1</integer>
+	<key>ListenSourceRevision</key>
+	<string>$(LISTEN_SOURCE_REVISION)</string>
+	<key>ListenSourceDirty</key>
+	<string>$(LISTEN_SOURCE_DIRTY)</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

@@ -6,10 +6,11 @@ import Testing
 @testable import HarnessCore
 #endif
 
+/// The current built-in v1 configuration, exactly as `docs/system.default.json` would hold it
+/// (`theCopyInDocsIsTheBuiltInConfiguration`). Taken from the source, so the checks do not
+/// depend on a generated file that a checkout may not have.
 private func v1Defaults() throws -> Data {
-    let root = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    return try Data(contentsOf: root.appending(path: "docs/system.default.json"))
+    Data(SystemConfig().json.utf8)
 }
 
 private func migrated() throws -> HarnessConfiguration {

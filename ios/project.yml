@@ -9,6 +9,8 @@ settings:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+    LISTEN_SOURCE_REVISION: unknown
+    LISTEN_SOURCE_DIRTY: unknown
     TARGETED_DEVICE_FAMILY: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
@@ -77,6 +79,8 @@ targets:
         CFBundleName: Listen
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ListenCommandLineVersion: 1
+        ListenSourceRevision: $(LISTEN_SOURCE_REVISION)
+        ListenSourceDirty: $(LISTEN_SOURCE_DIRTY)
         CFBundleURLTypes:
           - CFBundleURLName: com.meowop.listen.router
             CFBundleURLSchemes: [listen]
