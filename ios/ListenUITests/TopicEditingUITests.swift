@@ -137,7 +137,11 @@ import XCTest
         XCTAssertTrue(app.staticTexts["No archived topics"].waitForExistence(timeout: 5))
         let back = archive.buttons.firstMatch
         XCTAssertTrue(back.isHittable, "Back remains available at the top even when the archive is empty")
-        XCTAssertLessThan(back.frame.midY, app.frame.midY)
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        let bounds = window.frame
+        XCTAssertTrue(bounds.minY.isFinite && bounds.maxY.isFinite && !bounds.isEmpty)
+        XCTAssertLessThan(back.frame.midY, bounds.midY)
         back.tap()
         XCTAssertTrue(archive.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForExistence(timeout: 5))
