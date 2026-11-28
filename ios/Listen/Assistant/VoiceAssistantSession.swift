@@ -1808,10 +1808,6 @@ final class VoiceAssistantSession {
         return try await withTaskCancellationHandler { try await reading.value } onCancel: { reading.cancel() }
     }
 
-    // MARK: Web search
-
-    /// A web page a provider cited, if it is one a person can open: http or https, no
-    /// credentials in it, of ordinary length. The mark OpenAI adds to its links is left out.
     /// Each connected service's own MCP `instructions`, with the tool IDs they cover.
     /// The model treats them like tool descriptions: data about using those tools.
     nonisolated static func serviceGuidance(_ tools: [AssistantTool], only ids: Set<String>? = nil) -> HarnessValue {
@@ -1827,6 +1823,10 @@ final class VoiceAssistantSession {
         })
     }
 
+    // MARK: Web search
+
+    /// A web page a provider cited, if it is one a person can open: http or https, no
+    /// credentials in it, of ordinary length. The mark OpenAI adds to its links is left out.
     static func source(_ address: String) -> URL? {
         guard address.utf8.count <= 2048, var parts = URLComponents(string: address),
               ["https", "http"].contains(parts.scheme?.lowercased() ?? ""), parts.user == nil, parts.password == nil,
