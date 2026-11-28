@@ -392,7 +392,7 @@ private actor WorkWireDouble {
         let list: HarnessValue = .object(["type": .string("array"), "items": .object([
             "type": .string("string"), "enum": .array([.string("light"), .string("switch")]),
             "maxLength": .integer(6)]), "minItems": .integer(1), "maxItems": .integer(2), "uniqueItems": .bool(true)])
-        // A neutral name: some Home Assistant tool names carry an extra required-domain rule.
+        // Without an owner requirement (OwnerRequiredArgumentsTests), the schema alone decides.
         var tool = MCPTool(name: "set_demo_kinds", description: "Synthetic domain selection.", inputSchema: [
             "type": .string("object"), "properties": .object(["domain": list])])
         try #require(tool.fields != nil)
