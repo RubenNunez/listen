@@ -150,12 +150,13 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var noteStarted = false
     @ObservationIgnored private var earlySpeech: [UInt64: TranscriptSegment] = [:]
     /// The person's turn so far, by recogniser segment, until a pause ends it (`heardQuiet`).
-    @ObservationIgnored private var turn: [(segment: UInt64, text: String, recognizedWords: [String], isFinal: Bool)] = []
+    @ObservationIgnored private var turn: [(segment: UInt64, text: String, recognizedWords: [String], isFinal: Bool, source: TranscriptSegment)] = []
     @ObservationIgnored private var turnPrefix: String?
     @ObservationIgnored private var turnRevision = 0
     @ObservationIgnored private var turnSpeaker = SpeakerLabel.unknown
     @ObservationIgnored private var turnChangedAt = 0.0
     /// Words of each recogniser segment that earlier turns already sent.
+    @ObservationIgnored private var recognitionCommits = RecognitionCommitGuard()
     @ObservationIgnored private var sentWords: [UInt64: Int] = [:]
     @ObservationIgnored private var sentText: [UInt64: [String]] = [:]
     @ObservationIgnored private var consumedWithoutTurn: Set<UInt64> = []
@@ -469,6 +470,14 @@ final class VoiceAssistantSession {
             record?("voice_ignored", ["reason": "no microphone speech", "chars": segment.text.count])
             return
         }
+        switch recognitionCommits.observe(segment: segment.segmentID, start: segment.startMs, end: segment.endMs,
+                                           revision: segment.revision, text: segment.text) {
+        case .untracked: break
+        case .replay: return
+        case .changed(let turns):
+            recognitionChanged(segment, turns: turns)
+            return
+        }
         if segment.isFinal {
             record?("voice_input", ["state": "final", "segment_id": String(segment.segmentID),
                 "revision": segment.revision, "start_ms": segment.startMs, "end_ms": segment.endMs,
@@ -555,6 +564,7 @@ final class VoiceAssistantSession {
         send(.transcriptRevised(turn: id, revision: segment.revision, text: segment.text, speaker: segment.speaker))
         if segment.isFinal {
             lastUser = segment.text
+            rememberRecognition(segment, turn: id)
             send(.utteranceCommitted(turn: id, text: segment.text, speaker: segment.speaker))
         }
     }
@@ -659,13 +669,16 @@ final class VoiceAssistantSession {
         let index = turn.firstIndex { $0.segment == segment.segmentID }
         // A final result can contain exactly the same words as its draft.
         // Keep its completion state even when no text revision is needed.
-        if let index { turn[index].isFinal = segment.isFinal }
+        if let index {
+            turn[index].isFinal = segment.isFinal
+            turn[index].source = segment
+        }
         hearing = true
         if index.map({ turn[$0].text != fresh }) ?? true {
             if let index {
                 turn[index].text = fresh
                 turn[index].recognizedWords = words
-            } else { turn.append((segment.segmentID, fresh, words, segment.isFinal)) }
+            } else { turn.append((segment.segmentID, fresh, words, segment.isFinal, segment)) }
             turnSpeaker = segment.speaker
             turnChangedAt = now()
             turnRevision += 1
@@ -698,6 +711,7 @@ final class VoiceAssistantSession {
         record?("voice_turn_boundary", ["turn": id.rawValue, "state": "assembled",
             "segment_ids": turn.map { String($0.segment) }])
         for part in turn {
+            rememberRecognition(part.source, turn: id)
             sentWords[part.segment, default: 0] += part.text.split(whereSeparator: \.isWhitespace).count
             sentText[part.segment] = part.recognizedWords
         }
@@ -710,6 +724,47 @@ final class VoiceAssistantSession {
         turn = []
         turnPrefix = nil
         commit(text, turn: id, speaker: turnSpeaker)
+    }
+
+    private func rememberRecognition(_ segment: TranscriptSegment, turn: ConversationTurnID) {
+        recognitionCommits.committed(segment: segment.segmentID, start: segment.startMs, end: segment.endMs,
+                                    revision: segment.revision, text: segment.text, turn: turn.rawValue)
+    }
+
+    /// A rewrite of already committed audio is a correction notice, not new owner input.
+    /// Withdraw only work not dispatched; actual tool observations retain their own lifecycle.
+    private func recognitionChanged(_ segment: TranscriptSegment, turns: [String]) {
+        let affected = Set(turns.map(ConversationTurnID.init))
+        let responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
+        let operations = state.operations.filter { $0.request.proposedBy.map(responses.contains) == true }
+        let dispatched = operations.filter { $0.state.wasDispatched }.count
+        var withdrawn = 0
+        for operation in operations where !operation.state.wasDispatched && !operation.state.isFinal {
+            pending.removeAll { $0.id == operation.request.id }
+            send(.operationWithdrawn(operation: operation.request.id))
+            if let outcome = state.operation(operation.request.id)?.state, outcome == .cancelledBeforeDispatch(.withdrawn) {
+                record?("voice_operation", VoiceTrace.operation(outcome).merging([
+                    "id": operation.request.id.rawValue, "source": "recognition_revision"]) { _, new in new })
+                withdrawn += 1
+            }
+        }
+        for response in responses { send(.interrupted(response: response)) }
+        localSequences.removeAll { responses.contains($0.id) }
+        waitingWorkReplies.removeAll { responses.contains($0.root) }
+        preparationTask?.cancel(); preparationTask = nil
+        preparationEpoch += 1
+        prepared = .init(); preparedFillers.removeAll()
+        turn.removeAll { $0.segment == segment.segmentID }
+        if turn.isEmpty { turnPrefix = nil; finishing = nil }
+        hearing = inputSpeaking || !turn.isEmpty
+        record?("voice_input_revision", ["state": "superseded_committed_audio", "segment_id": String(segment.segmentID),
+            "revision": segment.revision, "start_ms": segment.startMs, "end_ms": segment.endMs,
+            "affected_turn_ids": turns, "withdrawn_operations": withdrawn, "dispatched_operations": dispatched])
+        failure = dispatched == 0
+            ? localized("The recognizer changed words from the same audio. I stopped unsent work. Please say the complete request again.",
+                        "Die Spracherkennung hat denselben Audioabschnitt korrigiert. Noch nicht gesendete Aufträge sind gestoppt. Bitte sage den vollständigen Wunsch noch einmal.")
+            : localized("The recognizer changed a request after an action was sent. Unsent work is stopped; sent actions were not undone. Please check the result before making a new request.",
+                        "Die Spracherkennung hat einen Auftrag nach dem Absenden einer Aktion korrigiert. Nicht gesendete Aufträge sind gestoppt; gesendete Aktionen wurden nicht rückgängig gemacht. Bitte prüfe das Ergebnis vor einem neuen Auftrag.")
     }
 
     private func commit(_ text: String, turn id: ConversationTurnID, speaker: SpeakerLabel) {
