@@ -13,7 +13,7 @@ import Testing
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LISTEN_ASR_QUALITY_PROBE"] == "1"), .timeLimit(.minutes(5)))
-    func compareFixedSyntheticAudioThroughTheActualSentenceTransport() async throws {
+    func compareFixedSyntheticAudioThroughTheActualVoiceTransport() async throws {
         let env = ProcessInfo.processInfo.environment
         try #require(AudioCapture.physicalInputDisabled && TalkBack.muted)
         let input = try #require(env["LISTEN_ASR_QUALITY_MANIFEST"])
