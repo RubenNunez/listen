@@ -43,6 +43,20 @@ import Testing
         #expect(images.first?.title == "Synthetic 1.jpg")
     }
 
+    @Test func currentThumbCDNTrackingIsStrippedWithoutAcceptingOtherQueries() async throws {
+        let tracked = "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Synthetic.jpg/640px-Synthetic.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+        var attributed = page(1, url: tracked)
+        var info = try #require((attributed["imageinfo"] as? [[String: Any]])?.first)
+        info["extmetadata"] = ["Artist": ["value": "A\u{202e}uthor\u{200b}"]]
+        attributed["imageinfo"] = [info]
+        var noTitle = page(3); noTitle["title"] = "File: <script>ignored</script>\u{200b}"
+        let reply = try response([attributed, page(2, url: tracked + "&arbitrary=value"), noTitle])
+        let images = try await WebImageSearch { _ in reply }.search(query: "Synthetic")
+        #expect(images.count == 1 && images.first?.thumbnailURL.host == "thumb.wikimedia.org")
+        #expect(images.first?.thumbnailURL.query == nil)
+        #expect(images.first?.author == "Author" && images.first?.license.isEmpty == true)
+    }
+
     @Test func invalidQueriesNeverReachTheNetwork() async throws {
         let tape = Requests(), reply = try response([])
         let search = WebImageSearch { request in await tape.add(request); return reply }

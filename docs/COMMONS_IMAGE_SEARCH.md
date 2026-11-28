@@ -15,8 +15,15 @@ treated as model instructions.
 
 The Foundation transport uses ephemeral sessions without cookies, credential
 storage or caches. HTTPS API requests and redirects stay on the exact Commons API
-endpoint; thumbnails stay on `upload.wikimedia.org/wikipedia/commons/`. No original
-files, SVG documents or arbitrary URLs are downloaded. API bodies are bounded to
+endpoint; thumbnails stay on the exact `thumb.wikimedia.org` or
+`upload.wikimedia.org` hosts under `/wikipedia/commons/`. Imageinfo's three known
+`utm_source`, `utm_campaign` and `utm_content` parameters are removed before
+retrieval; other thumbnail query parameters are rejected. Only
+provider-returned bounded raster previews are loaded; for small files this can be
+the original raster URL. SVG documents and arbitrary URLs are not downloaded.
+Reported preview dimensions must be at most 1600 pixels per side, since Commons
+may return a pregenerated size larger than the requested 640 pixels.
+API bodies are bounded to
 512 KiB while streaming; thumbnails to 2 MiB, with JPEG/PNG/WebP MIME and signature
 checks. HTTP authentication challenges are cancelled; ordinary HTTPS trust
 validation remains enabled. Cancellation propagates without automatic retries.

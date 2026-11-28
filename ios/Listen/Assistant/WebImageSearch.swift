@@ -25,7 +25,7 @@ struct WebImageSearch: Sendable {
     static let maximumThumbnailBytes = 2 * 1024 * 1024
     private let exchange: Exchange
 
-    init(exchange: Exchange? = nil) { self.exchange = exchange ?? Self.fetch }
+    init(exchange: Exchange? = nil) { self.exchange = exchange ?? { request in try await Self.fetch(request) } }
 
     func search(query: String) async throws -> [WebImageResult] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -61,8 +61,7 @@ struct WebImageSearch: Sendable {
                   let title = page["title"] as? String,
                   let info = (page["imageinfo"] as? [[String: Any]])?.first,
                   let originalMIME = info["mime"] as? String, originalMIME.hasPrefix("image/"),
-                  let address = info["thumburl"] as? String, let thumbnail = URL(string: address),
-                  Self.trustedThumbnail(thumbnail),
+                  let address = info["thumburl"] as? String, let thumbnail = Self.previewURL(address),
                   Self.rasterMIMEs.contains(info["thumbmime"] as? String ?? originalMIME),
                   let width = info["thumbwidth"] as? Int, let height = info["thumbheight"] as? Int,
                   (1...1600).contains(width), (1...1600).contains(height) else { continue }
@@ -72,7 +71,9 @@ struct WebImageSearch: Sendable {
             }
             let source = URL(string: "https://commons.wikimedia.org/?curid=\(pageID)")!
             guard !images.contains(where: { $0.sourceURL == source }) else { continue }
-            images.append(.init(title: Self.plain(title.hasPrefix("File:") ? String(title.dropFirst(5)) : title, limit: 200),
+            let displayTitle = Self.plain(title.hasPrefix("File:") ? String(title.dropFirst(5)) : title, limit: 200)
+            guard !displayTitle.isEmpty else { continue }
+            images.append(.init(title: displayTitle,
                 thumbnailURL: thumbnail, sourceURL: source, author: value("Artist"), license: value("LicenseShortName")))
             if images.count == 4 { break }
         }
@@ -114,8 +115,19 @@ struct WebImageSearch: Sendable {
         trustedBase(url, host: "commons.wikimedia.org") && url.path == "/w/api.php"
     }
     static func trustedThumbnail(_ url: URL) -> Bool {
-        url.absoluteString.utf8.count <= 4096 && trustedBase(url, host: "upload.wikimedia.org")
+        guard let host = url.host, ["upload.wikimedia.org", "thumb.wikimedia.org"].contains(host) else { return false }
+        return url.absoluteString.utf8.count <= 4096 && trustedBase(url, host: host)
             && url.path.hasPrefix("/wikipedia/commons/") && url.query == nil
+    }
+    private static func previewURL(_ address: String) -> URL? {
+        guard address.utf8.count <= 4096, var parts = URLComponents(string: address) else { return nil }
+        // Imageinfo currently adds these attribution-tracking parameters. They
+        // are not needed to retrieve the image and are never sent by this client.
+        let tracking: Set<String> = ["utm_source", "utm_campaign", "utm_content"]
+        guard (parts.queryItems ?? []).allSatisfy({ tracking.contains($0.name) }) else { return nil }
+        parts.query = nil
+        guard let url = parts.url, trustedThumbnail(url) else { return nil }
+        return url
     }
     private static func request(_ url: URL, accept: String) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -137,7 +149,10 @@ struct WebImageSearch: Sendable {
                 text = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
             }
         }
-        text = String(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) })
+        text = String(text.unicodeScalars.filter {
+            $0.properties.generalCategory != .format
+                && (!CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0))
+        })
         return String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(limit))
     }
 
