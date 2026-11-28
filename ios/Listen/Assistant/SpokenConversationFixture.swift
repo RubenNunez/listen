@@ -5,17 +5,30 @@ import SwiftUI
 /// device is used. It renders the production conversation view, not a copied layout.
 @MainActor struct SpokenConversationFixture: View, Identifiable {
     let id: UUID
+    private let cards: Bool
     @State private var model: SessionModel
     private let transport: FixtureVoiceTransport
     @State private var started = false
+    @Environment(\.dynamicTypeSize) private var preferredTypeSize
 
-    init(id: UUID) {
+    private var fixtureTypeSize: DynamicTypeSize {
+        let args = ProcessInfo.processInfo.arguments
+        guard cards, let index = args.firstIndex(of: "-UIPreferredContentSizeCategoryName"),
+              args.indices.contains(index + 1),
+              args[index + 1] == "UICTContentSizeCategoryAccessibilityXXXL" else { return preferredTypeSize }
+        // Catalyst may ignore UIKit's launch preference. This explicit synthetic
+        // mode must exercise real accessibility sizing rather than duplicate normal.
+        return .accessibility5
+    }
+
+    init(id: UUID, cards: Bool = false) {
         self.id = id
+        self.cards = cards
         let transport = FixtureVoiceTransport()
         self.transport = transport
         var config = SystemConfig()
         var voice = VoiceAssistantConfiguration()
-        voice.enabled = true; voice.answerSource = .harness; voice.recordAudio = false
+        voice.enabled = !cards; voice.answerSource = .harness; voice.recordAudio = false
         config.conversation = voice
         let frozenConfig = config
         let system = ListenSystem(id: "fixture-" + id.uuidString, name: "Interview", summary: "Synthetic layout only",
@@ -33,20 +46,24 @@ import SwiftUI
 
     static func requested() -> Self? {
         let args = ProcessInfo.processInfo.arguments
-        guard let index = args.firstIndex(of: "-spokenConversationFixture"), args.indices.contains(index + 1),
+        guard let index = args.firstIndex(where: { ["-spokenConversationFixture", "-cardConversationFixture"].contains($0) }), args.indices.contains(index + 1),
               let id = UUID(uuidString: args[index + 1]) else { return nil }
-        return Self(id: id)
+        return Self(id: id, cards: args[index] == "-cardConversationFixture")
     }
 
     var body: some View {
         ListenView(model: model)
+            .environment(\.dynamicTypeSize, fixtureTypeSize)
+            // Constrain the production view even on a wide UI-test host. The normal
+            // spoken fixture keeps its existing size and behavior.
+            .frame(width: cards ? 340 : nil, height: cards ? 740 : nil)
             .task {
                 guard !started else { return }
                 started = true
                 var topic = Topic(name: "iOS Interview")
                 topic.id = id
                 topic.language = .de
-                model.start(topic, spoken: true)
+                model.start(topic, spoken: !cards)
                 for _ in 0..<100 {
                     if model.core.phase == .listening { break }
                     try? await Task.sleep(for: .milliseconds(10))

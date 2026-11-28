@@ -121,62 +121,8 @@ struct ListenView: View {
     private var header: some View {
         VStack(spacing: 8) {
             if showsHeaderControls {
-            HStack {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(core.forwardsAudio ? Color.red : Color.secondary)
-                        .frame(width: 9, height: 9)
-                        .accessibilityHidden(true)
-                    // Spoken, "Listening" would also stand here while Listen talks and does not hear.
-                    if spoken == nil || core.phase != .listening {
-                        Text(core.phase.title).font(.subheadline.weight(.semibold))
-                    }
-                    Text(elapsed).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-                    if model.isRecording {
-                        Text("REC").font(.caption2.weight(.bold)).foregroundStyle(.red)
-                            .accessibilityLabel("This conversation is being recorded on this device")
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .glassEffect(.regular, in: .capsule)
-                .accessibilityElement(children: .combine)
-                Spacer()
-                // Spoken, only hearing and the voice are on the device; the answers come from the
-                // providers of the chosen system, so "On device" would not be true of the whole.
-                Text(model.isDemo ? "\(model.topicName) · Demo" : spoken != nil ? model.topicName : "\(model.topicName) · On device")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .glassEffect(.regular, in: .capsule)
-                // Spoken on a narrow screen there is no list of what was heard to show or hide.
-                if spoken == nil || wide {
-                    Button { showHeard.toggle() } label: {
-                        Image(systemName: showHeard ? "ear.fill" : "ear")
-                            .frame(width: 30, height: 30)
-                    }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .accessibilityLabel(showHeard ? "Hide what was heard" : "Show what was heard")
-                }
-                if !model.isDemo {
-                    Button { withAnimation(.smooth(duration: 0.3)) { model.showsTimeline.toggle() } } label: {
-                        Image(systemName: "chart.bar.xaxis").frame(width: 30, height: 30)
-                    }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .accessibilityLabel("Timeline of this conversation")
-                    Button { showLayers.toggle() } label: {
-                        Image(systemName: showLayers ? "square.3.layers.3d.top.filled" : "square.3.layers.3d")
-                            .frame(width: 30, height: 30)
-                    }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .accessibilityLabel(showLayers ? "Hide layers" : "Show layers")
-                }
-            }
-            .dynamicTypeSize(...(spoken != nil ? DynamicTypeSize.accessibility1 : .accessibility5))
+                conversationHeader
+                    .dynamicTypeSize(...(spoken != nil ? DynamicTypeSize.accessibility1 : .accessibility5))
             }
             participants
                 .dynamicTypeSize(...(spoken != nil ? DynamicTypeSize.accessibility1 : .accessibility5))
@@ -224,6 +170,107 @@ struct ListenView: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
         .animation(.smooth, value: core.phase)
+    }
+
+    /// Fit by the content's measured width, including Dynamic Type. A narrow card
+    /// layout gets a separate controls row instead of squeezing status words vertically.
+    private var conversationHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                captureStatus.fixedSize(horizontal: true, vertical: true)
+                Spacer(minLength: 12)
+                headerAccessories.fixedSize(horizontal: true, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                captureStatus
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                headerAccessories
+            }
+        }
+    }
+
+    private var captureStatus: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { capturePhase; captureMetrics }
+            // Extreme accessibility sizes can give status and metrics their own
+            // rows; labels stay single-line and recording is never removed.
+            VStack(alignment: .leading, spacing: 6) { capturePhase; captureMetrics }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .glassEffect(.regular, in: .capsule)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var capturePhase: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(core.forwardsAudio ? Color.red : Color.secondary)
+                .frame(width: 9, height: 9)
+                .accessibilityHidden(true)
+            // Spoken, Listening would also stand here while Listen does not hear.
+            if spoken == nil || core.phase != .listening {
+                Text(core.phase.title).font(.subheadline.weight(.semibold))
+                    .lineLimit(1).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var captureMetrics: some View {
+        HStack(spacing: 8) {
+            Text(elapsed).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                .lineLimit(1).fixedSize(horizontal: true, vertical: true)
+            if model.isRecording {
+                Text("REC").font(.caption2.weight(.bold)).foregroundStyle(.red)
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: true)
+                    .accessibilityLabel("This conversation is being recorded on this device")
+            }
+        }
+    }
+
+    private var headerAccessories: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { topicBadge; Spacer(minLength: 8); headerButtons }
+            VStack(alignment: .leading, spacing: 8) { topicBadge; headerButtons }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var topicBadge: some View {
+        // Only input and speech are local in spoken mode; keep the existing wording.
+        Text(model.isDemo ? "\(model.topicName) · Demo" : spoken != nil ? model.topicName : "\(model.topicName) · On device")
+            .font(.caption.weight(.semibold)).lineLimit(1)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .glassEffect(.regular, in: .capsule)
+    }
+
+    private var headerButtons: some View {
+        HStack(spacing: 8) {
+            // Spoken on a narrow screen there is no list of what was heard to show or hide.
+            if spoken == nil || wide {
+                Button { showHeard.toggle() } label: {
+                    Image(systemName: showHeard ? "ear.fill" : "ear")
+                        .frame(minWidth: 30, minHeight: 30)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(showHeard ? "Hide what was heard" : "Show what was heard")
+            }
+            if !model.isDemo {
+                Button { withAnimation(.smooth(duration: 0.3)) { model.showsTimeline.toggle() } } label: {
+                    Image(systemName: "chart.bar.xaxis").frame(minWidth: 30, minHeight: 30)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("Timeline of this conversation")
+                Button { showLayers.toggle() } label: {
+                    Image(systemName: showLayers ? "square.3.layers.3d.top.filled" : "square.3.layers.3d")
+                        .frame(minWidth: 30, minHeight: 30)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(showLayers ? "Hide layers" : "Show layers")
+            }
+        }
     }
 
     /// Who is in the conversation, with the last speaker filled in.

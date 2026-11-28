@@ -4,7 +4,7 @@ import XCTest
 @MainActor final class TopicEditingUITests: XCTestCase {
     private func launch(fixture: UUID = UUID(), blockedStore: Bool = false, longList: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = ProcessInfo.processInfo.environment["LISTEN_UI_TEST_APP_ID"].map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
         app.launchArguments = ["-microphoneOn", "NO", "-recordRuns", "NO", "-topicUXFixture", fixture.uuidString]
         if blockedStore { app.launchArguments.append("-topicUXBlockedStore") }
         if longList { app.launchArguments.append("-topicUXLongList") }
@@ -15,7 +15,7 @@ import XCTest
     private func openTopics(_ app: XCUIApplication) {
         XCTAssertTrue(app.buttons["Open topics"].waitForExistence(timeout: 10))
         app.buttons["Open topics"].tap()
-        XCTAssertTrue(app.buttons["New topic"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["New topic"].waitForExistence(timeout: 5), app.debugDescription)
     }
     private func create(_ name: String, in app: XCUIApplication) {
         app.buttons["New topic"].tap()
@@ -127,10 +127,23 @@ import XCTest
         app.buttons["topic.archive"].tap()
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForNonExistence(timeout: 5))
         app.buttons["topics.archive"].tap()
+        let archive = app.navigationBars["Archive"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Back to topics"].exists, "Archive returns through its native navigation bar")
+        XCTAssertFalse(app.buttons["topics.archive"].isHittable, "No bottom archive/back toggle belongs to the destination")
         app.buttons["Options for Synthetic renamed topic"].tap()
         app.buttons["topic.archive"].tap()
-        app.buttons["topics.archive"].tap()
+        XCTAssertTrue(app.staticTexts["No archived topics"].waitForExistence(timeout: 5))
+        let back = archive.buttons.firstMatch
+        XCTAssertTrue(back.isHittable, "Back remains available at the top even when the archive is empty")
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        let bounds = window.frame
+        XCTAssertTrue(bounds.minY.isFinite && bounds.maxY.isFinite && !bounds.isEmpty)
+        XCTAssertLessThan(back.frame.midY, bounds.midY)
+        back.tap()
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["General"].exists)
     }
