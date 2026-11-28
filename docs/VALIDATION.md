@@ -434,3 +434,30 @@ Serie." the model called no tool and said that no episodes were available. Three
 conversations are a small sample; this shows that the probe runs and what it reports,
 not a reliability rate. No device, microphone, speech recognition or voice output was
 involved.
+
+### Owner-required arguments instead of a built-in domain rule
+
+`MCPTool` no longer applies a rule to two tool names of one home server. The owner
+marks arguments as always required per binding in Connections; a call without a
+non-empty value for them is not sent (RubenNunez/listen#15, option a). Bindings saved
+earlier carry the former rule over until the owner changes the setting, so an
+installed configuration loses no protection. The reply prompt now states the general
+form: required arguments need resolved non-empty values, and a request for all of one
+kind never becomes every kind.
+
+`OwnerRequiredArgumentsTests` cover the schema the model sees, empty and missing
+values, the carried-over rule, the saved file and the store's validation, and the
+editor's choices. `ActionScopeProbe` is an opt-in real-model probe with a fake
+two-room server whose on/off tools leave `name`, `area` and `domain` optional. Six
+turns cover rooms, "all lights", a reversal, a fan and a pronoun. Measured on
+28 November 2026 on the Mac, three fresh conversations each:
+
+| Build | Rules met |
+| --- | --- |
+| `main` (built-in rule, light-specific prompt) | 18 of 18 |
+| owner requirement, general prompt | 18 of 18 |
+
+The existing reversal probe (`realModelsKeepReversalsAndRoomContinuationsOnTheLatestNativeScope`)
+also passed all seven turns with the general prompt. No device was switched; the
+editor was not checked on a device.
+

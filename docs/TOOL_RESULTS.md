@@ -71,6 +71,17 @@ accepts. Listen's own instructions stay general.
   owner's or the user's instructions, and it does not apply to other servers' tools.
 - When a turn withholds tools, it withholds the guidance too.
 
+## Before a call: what the owner requires
+
+Listen applies no rule for a particular service or tool name. The owner can mark any
+argument a tool declares as **always required** for a binding (`requiredArguments`
+in the saved connection). Listen then lists it as required in the schema the model
+sees, adds `minItems: 1` to an array and `minLength: 1` to a string, and does not
+send a call whose value is missing, empty or only whitespace. A name the schema does
+not declare is ignored, so this never widens what the server accepts. Bindings saved
+before owners could choose keep the one rule earlier builds applied in code until the
+owner changes it.
+
 ## Before a call: the confirmation card
 
 When an action needs the owner's confirmation, Listen shows what the server declared
