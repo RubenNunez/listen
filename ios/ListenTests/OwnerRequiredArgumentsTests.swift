@@ -89,10 +89,11 @@ import Testing
         let bound = try #require(tools.first)
         #expect(missing.isEmpty && bound.descriptor.required == ["name", "kind"])
         #expect(bound.registered?.required == ["name", "kind"])
-        let rejected = await bound.client.call(bound.descriptor, arguments: ["name": .string("Demo"), "kind": .array([])])
+        let client = try #require(bound.client)
+        let rejected = await client.call(bound.descriptor, arguments: ["name": .string("Demo"), "kind": .array([])])
         #expect(rejected == .completed(.failed(detail: "The tool arguments do not match its supported schema.")))
         #expect(await wire.calls == 0, "a call without the required detail is never sent")
-        #expect(await bound.client.call(bound.descriptor, arguments: ["name": .string("Demo"), "kind": .array([.string("lamp")])])
+        #expect(await client.call(bound.descriptor, arguments: ["name": .string("Demo"), "kind": .array([.string("lamp")])])
                 == .completed(.succeeded(detail: "Synthetic switch acknowledged.")))
         for names in [["kind", "kind"], ["not a name"], Array(repeating: "x", count: 33).enumerated().map { "x\($0.offset)" }] {
             #expect(throws: MCPFailure.self) {
