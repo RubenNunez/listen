@@ -127,10 +127,19 @@ import XCTest
         app.buttons["topic.archive"].tap()
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForNonExistence(timeout: 5))
         app.buttons["topics.archive"].tap()
+        let archive = app.navigationBars["Archive"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Back to topics"].exists, "Archive returns through its native navigation bar")
+        XCTAssertFalse(app.buttons["topics.archive"].isHittable, "No bottom archive/back toggle belongs to the destination")
         app.buttons["Options for Synthetic renamed topic"].tap()
         app.buttons["topic.archive"].tap()
-        app.buttons["topics.archive"].tap()
+        XCTAssertTrue(app.staticTexts["No archived topics"].waitForExistence(timeout: 5))
+        let back = archive.buttons.firstMatch
+        XCTAssertTrue(back.isHittable, "Back remains available at the top even when the archive is empty")
+        XCTAssertLessThan(back.frame.midY, app.frame.midY)
+        back.tap()
+        XCTAssertTrue(archive.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Synthetic renamed topic"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["General"].exists)
     }
