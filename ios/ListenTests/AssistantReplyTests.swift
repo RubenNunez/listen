@@ -55,6 +55,18 @@ import Testing
         #expect(encoded.split(separator: "\"messages\"", maxSplits: 1).first == next.split(separator: "\"messages\"", maxSplits: 1).first)
     }
 
+    @Test func citationTextComesFromValidatedSpeechBeforeLinkCleanup() throws {
+        var reply = AssistantReplyText(dropsLinks: true)
+        _ = try reply.append(#"{"calls":[],"speech":"Read [the reference](https:\/\/example.com\/reference)."}"#)
+        #expect(reply.citationText == nil)
+        #expect(try reply.finish().text == "Read the reference.")
+        #expect(reply.citationText == "Read [the reference](https://example.com/reference).")
+        _ = try reply.append(" invalid trailing content")
+        #expect(reply.citationText == nil)
+        #expect(throws: (any Error).self) { try reply.finish() }
+        #expect(reply.citationText == nil)
+    }
+
     @Test func invalidStructuredRepliesNeverPublishBeforeValidation() throws {
         var reply = AssistantReplyText()
         let early = try reply.append(#"{"calls":[],"speech":"The light is on. "#)
@@ -140,6 +152,7 @@ import Testing
             var reply = AssistantReplyText()
             #expect(try reply.append(json).isEmpty)
             #expect(throws: (any Error).self) { try reply.finish() }
+            #expect(reply.citationText == nil)
         }
     }
 
