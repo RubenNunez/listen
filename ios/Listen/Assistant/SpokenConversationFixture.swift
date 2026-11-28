@@ -9,6 +9,17 @@ import SwiftUI
     @State private var model: SessionModel
     private let transport: FixtureVoiceTransport
     @State private var started = false
+    @Environment(\.dynamicTypeSize) private var preferredTypeSize
+
+    private var fixtureTypeSize: DynamicTypeSize {
+        let args = ProcessInfo.processInfo.arguments
+        guard cards, let index = args.firstIndex(of: "-UIPreferredContentSizeCategoryName"),
+              args.indices.contains(index + 1),
+              args[index + 1] == "UICTContentSizeCategoryAccessibilityXXXL" else { return preferredTypeSize }
+        // Catalyst may ignore UIKit's launch preference. This explicit synthetic
+        // mode must exercise real accessibility sizing rather than duplicate normal.
+        return .accessibility5
+    }
 
     init(id: UUID, cards: Bool = false) {
         self.id = id
@@ -42,6 +53,7 @@ import SwiftUI
 
     var body: some View {
         ListenView(model: model)
+            .environment(\.dynamicTypeSize, fixtureTypeSize)
             // Constrain the production view even on a wide UI-test host. The normal
             // spoken fixture keeps its existing size and behavior.
             .frame(width: cards ? 340 : nil, height: cards ? 740 : nil)
