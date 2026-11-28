@@ -189,7 +189,7 @@ import Testing
                 reactionDelay: env["LISTEN_CONVERSATION_REACTIONS"] == "1" ? ConversationReaction.delay : nil,
                 context: AssistantContext(earlier: "Historical quote, not an active instruction: the user once tested saying Hey Listen before each sentence. This preference was removed."),
                 openingModel: adaptive ? configuration.openingModel : nil, openingReviewer: reviewer, inputEncoder: inputEncoder)
-            let transport = LocalTransport(language: .de)
+            let transport = LocalTransport(language: .de, framing: .utterance)
             session.record = { kind, fields in
                 log.note(kind, fields)
                 if kind == "voice_playback" || kind == "voice_barge_in" {

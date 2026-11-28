@@ -6,6 +6,20 @@ struct MCPToolPermission: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var tool: String
     var withoutConfirmation = false
+    /// Arguments the owner requires for this tool, beyond what its server's schema requires.
+    /// Each must be sent with a non-empty value, or the call is not sent. `nil`: saved
+    /// before owners could choose this, so `legacyRequiredArguments` applies.
+    var requiredArguments: [String]? = nil
+
+    var effectiveRequiredArguments: [String] { requiredArguments ?? Self.legacyRequiredArguments(tool) }
+
+    /// Earlier builds required a device domain for two generic on/off tools of one home
+    /// automation server in code, because both otherwise accept an empty object, which can
+    /// fail or imply every device. A binding saved before owners could set requirements
+    /// keeps exactly that until the owner chooses. Remove once no such binding remains.
+    static func legacyRequiredArguments(_ tool: String) -> [String] {
+        ["HassTurnOn", "HassTurnOff"].contains(tool) ? ["domain"] : []
+    }
 }
 
 struct MCPServerBinding: Codable, Identifiable, Equatable, Sendable {
@@ -20,13 +34,20 @@ struct MCPServerBinding: Codable, Identifiable, Equatable, Sendable {
 struct AssistantTool: Sendable {
     var capability: ConversationCapabilityID
     var descriptor: MCPTool
-    var client: MCPClient
+    var client: MCPClient? = nil
     var standing: Bool
     var binding: MCPServerBinding? = nil
     /// The server's MCP `instructions` for its tools, as bounded untrusted data.
     var guidance: String? = nil
+    /// A built-in read-only executor has no MCP binding, endpoint or stored token.
+    var nativeExecute: (@Sendable (ConversationOperationRequest) async -> ConversationToolObservation)? = nil
     var registered: RegisteredConversationTool? {
         guard let fields = descriptor.fields else { return nil }
+        if let nativeExecute {
+            guard client == nil, binding == nil else { return nil }
+            return .init(id: capability, fields: fields, required: descriptor.required, execute: nativeExecute)
+        }
+        guard let client else { return nil }
         return .init(id: capability, fields: fields, required: descriptor.required, execute: { [client, descriptor] request in
             await client.call(descriptor, arguments: request.arguments)
         })
@@ -82,6 +103,9 @@ final class MCPStore {
             for permission in server.permissions {
                 guard permission.id.wholeMatch(of: /[A-Za-z0-9_.-]{1,100}/) != nil,
                       aliases.insert(permission.id).inserted, !permission.tool.isEmpty, permission.tool.count <= 128 else { throw MCPFailure.invalidResponse }
+                let required = permission.requiredArguments ?? []
+                guard required.count <= 32, Set(required).count == required.count,
+                      required.allSatisfy({ $0.wholeMatch(of: /[A-Za-z0-9_.-]{1,100}/) != nil }) else { throw MCPFailure.invalidResponse }
             }
         }
     }
@@ -171,7 +195,8 @@ final class MCPStore {
                 let guidance = await client.instructions()
                 for permission in selected {
                     guard let tool = catalogue.first(where: { $0.name == permission.tool }), tool.fields != nil else { continue }
-                    result.append(.init(capability: .init(permission.id), descriptor: tool, client: client, standing: permission.withoutConfirmation,
+                    result.append(.init(capability: .init(permission.id), descriptor: tool.requiring(permission.effectiveRequiredArguments),
+                                        client: client, standing: permission.withoutConfirmation,
                                         binding: server, guidance: guidance))
                     missing.remove(permission.id)
                 }

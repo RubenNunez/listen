@@ -24,7 +24,10 @@ private actor MCPWireDouble {
     var wrongID = false
     /// The server's MCP `instructions`; without them discovery is unsupported, as on many servers.
     var guidance: String?
-    init(guidance: String? = nil) { self.guidance = guidance }
+    var catalogue: [MCPTool]
+    init(guidance: String? = nil, catalogue: [MCPTool] = [syntheticTool]) {
+        self.guidance = guidance; self.catalogue = catalogue
+    }
     func setToolError() { toolError = true }
     func setWrongID() { wrongID = true }
     func send(_ request: URLRequest, id: String?) async throws -> MCPHTTPResponse {
@@ -41,7 +44,8 @@ private actor MCPWireDouble {
             guard let guidance else { throw MCPFailure.unsupported }
             result = .object(["supportedVersions": .array([.string("2026-07-28")]), "capabilities": .object([:]), "ttlMs": .integer(0), "instructions": .string(guidance)])
         case "tools/list":
-            result = .object(["tools": .array([.object(["name": .string(syntheticTool.name), "description": .string(syntheticTool.description), "inputSchema": .object(syntheticTool.inputSchema)])])])
+            result = .object(["tools": .array(catalogue.map { .object(["name": .string($0.name),
+                "description": .string($0.description), "inputSchema": .object($0.inputSchema)]) })])
         case "tools/call":
             calls += 1
             if holdsResult { await withCheckedContinuation { heldResult = $0 } }
@@ -392,7 +396,7 @@ private actor WorkWireDouble {
         let list: HarnessValue = .object(["type": .string("array"), "items": .object([
             "type": .string("string"), "enum": .array([.string("light"), .string("switch")]),
             "maxLength": .integer(6)]), "minItems": .integer(1), "maxItems": .integer(2), "uniqueItems": .bool(true)])
-        // A neutral name: some Home Assistant tool names carry an extra required-domain rule.
+        // Without an owner requirement (OwnerRequiredArgumentsTests), the schema alone decides.
         var tool = MCPTool(name: "set_demo_kinds", description: "Synthetic domain selection.", inputSchema: [
             "type": .string("object"), "properties": .object(["domain": list])])
         try #require(tool.fields != nil)
@@ -1330,8 +1334,8 @@ private actor WorkWireDouble {
         }
         Issue.record("Timed out waiting for a synthetic assistant event")
     }
-    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, guidance: String? = nil) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
-        let wire = MCPWireDouble(guidance: guidance), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
+    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, guidance: String? = nil, descriptor: MCPTool = syntheticTool) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
+        let wire = MCPWireDouble(guidance: guidance, catalogue: [descriptor]), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
         let store = MCPStore(file: storeFile ?? FileManager.default.temporaryDirectory.appending(path: "voice-tests-\(UUID())/mcp.json"),
             readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in },
             makeClient: { binding, _ in try MCPClient(endpoint: binding.endpoint, revision: binding.revision, exchange: { try await wire.send($0, id: $1) }) })
@@ -1452,6 +1456,145 @@ private actor WorkWireDouble {
         session.heardQuiet(for: 0.7)
         try await wait { !session.thinking && session.lastReply == "A synthetic reply." }
         #expect(await model.inputs.first?.contains("Ich brauche Milch und Brot.") == true)
+    }
+
+    private func ranged(_ id: UInt64, _ text: String, end: UInt64 = 2000,
+                        final: Bool = false, revision: Int = 1) -> TranscriptSegment {
+        var segment = heard(id, text, final: final, revision: revision)
+        segment.startMs = 1000; segment.endMs = end
+        return segment
+    }
+
+    @Test func aSameRangeCorrectionBeforeCommitKeepsTheFullConstraint() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        await model.configure(output: "A synthetic answer.")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(1, "Set the synthetic lamp on."))
+        session.receive(ranged(1, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(await model.inputs.isEmpty)
+        clock = 1
+        session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "A synthetic answer." }
+        #expect(session.lastUser == "Do not set the synthetic lamp on.")
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func aSameRangeLateRewriteCancelsGenerationWithoutASecondRequest() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.configure(output: "", suspended: true)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(10, "Explain the synthetic example."))
+        clock = 1; session.heardQuiet(for: 1)
+        await asked(model, 1)
+        session.receive(ranged(10, "Do not explain the synthetic example.", final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        await model.finish()
+        try await wait { !session.thinking }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+        #expect(session.failure?.contains("recognizer changed") == true)
+        #expect(events.filter { $0.0 == "voice_input_revision" }.count == 1)
+        #expect(events.filter { $0.0 == "voice_user" }.count == 1)
+    }
+
+    @Test func aLateRewriteWithdrawsPendingConsentWithoutCallingItOwnerDenial() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(11, "Set the synthetic lamp on."))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.pending.count == 1 }
+        let pending = try #require(session.pending.first)
+        session.receive(ranged(11, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(session.pending.isEmpty)
+        #expect(session.state.operation(pending.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        session.decide(pending, allow: true) // A stale UI callback cannot dispatch it.
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+        #expect(!events.contains { $0.0 == "voice_operation" && $0.1["state"] as? String == "owner_denied" })
+        #expect(events.contains { $0.0 == "voice_operation" && $0.1["state_reason"] as? String == "withdrawn" })
+    }
+
+    @Test func aLateRewriteCannotUndoOrRetryAnAlreadyDispatchedAction() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(standing: true, speakReplies: false, now: { clock })
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        await wire.holdResult()
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(12, "Set the synthetic lamp on."))
+        clock = 1; session.heardQuiet(for: 1)
+        for _ in 0..<300 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let operation = try #require(session.state.operations.first)
+        #expect(operation.state == .dispatched)
+        session.receive(ranged(12, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(session.state.operation(operation.id)?.state == .dispatched)
+        #expect(session.failure?.contains("not undone") == true)
+        // Release before another pause: the intentionally broken baseline must not
+        // strand a second mock continuation when it wrongly dispatches again.
+        await wire.releaseResult()
+        try await wait { session.state.operation(operation.id)?.state == .succeeded(detail: "Synthetic lamp acknowledged.") }
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test(arguments: ["Yes.", "No.", "Why?"])
+    func shortRepliesWithNewAudioRemainNewTurns(_ reply: String) async throws {
+        var clock = 0.0
+        let (session, model, _, _) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        await model.configure(output: "Should I explain the example?")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(13, "Explain the synthetic example.", final: true))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "Should I explain the example?" }
+        session.receive(ranged(13, reply, end: 3000, final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<300 { if await model.inputs.count == 2 { break }; await Task.yield() }
+        #expect(await model.inputs.count == 2)
+        #expect(session.lastUser == reply)
+        #expect(session.failure == nil)
+    }
+
+    @Test func aShortStopInNewAudioStillStopsTheSession() async throws {
+        var clock = 0.0
+        let (session, model, _, _) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var stopped = false
+        session.onStopRequested = { stopped = true }
+        await model.configure(output: "A synthetic answer.")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(14, "Explain the synthetic example.", final: true))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "A synthetic answer." }
+        session.receive(ranged(14, "Stop", end: 3000, final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        #expect(stopped)
+        #expect(await model.inputs.count == 1)
     }
 
     @Test func lateWordsCoalesceBeforeResendingTheWholeTurn() async throws {
@@ -2511,19 +2654,28 @@ private actor WorkWireDouble {
 
     @Test func quickLaunchRequiresAnActiveVoiceTopicAndConsumesItsRequestOnce() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "launch-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preferenceName = "launch-tests-\(UUID())"
+        let preferences = try #require(UserDefaults(suiteName: preferenceName))
+        defer { preferences.removePersistentDomain(forName: preferenceName) }
         let topics = TopicStore(file: root.appending(path: "topics.json"))
         let systems = SystemStore(file: root.appending(path: "systems.json"), current: SystemConfig())
-        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(store: topics, systems: systems) }
+        // Every active runnable topic now supports voice, including the initial General topic.
+        #expect(try AssistantLaunch.topic(store: topics, systems: systems, preferences: preferences).id == topics.selectedID)
+        var unavailable = topics.selected
+        unavailable.system = "missing-synthetic-system"
+        topics.upsert(unavailable)
+        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(store: topics, systems: systems, preferences: preferences) }
         var topic = Topic(name: "Synthetic voice")
         topic.system = "voice-assistant"
         topics.upsert(topic)
-        #expect(try AssistantLaunch.topic(topic.id, store: topics, systems: systems).id == topic.id)
+        #expect(try AssistantLaunch.topic(topic.id, store: topics, systems: systems, preferences: preferences).id == topic.id)
         let queue = AssistantLaunch()
         queue.launch(topic: topic.id)
         #expect(queue.take()?.topic == topic.id)
         #expect(queue.take() == nil)
         topic.archived = true; topics.upsert(topic)
-        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(topic.id, store: topics, systems: systems) }
+        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(topic.id, store: topics, systems: systems, preferences: preferences) }
     }
 
     // MARK: Web search and its acknowledgement
@@ -2677,6 +2829,100 @@ private actor WorkWireDouble {
             if await model.inputs.count == count, await model.waitingForCompletion { return }
             try? await Task.sleep(for: .milliseconds(2))
         }
+    }
+
+    @Test(arguments: ["bound", "none", "withheld"])
+    func validatedJSONFollowupRetainsKnownSpokenCitationsAcrossToolModes(_ mode: String) async throws {
+        let reviewer = VoicePlannerDouble()
+        await reviewer.configure(tier: "sol", usesTools: false, usesWeb: true)
+        let (session, model, speaker, wire) = try setup(withTools: mode != "none", adaptive: mode == "withheld",
+            webSearch: true, modelName: "chatgpt/synthetic", reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: "", suspended: true)
+        try await wait { session.ready }
+        session.submit("Explain a synthetic source claim.")
+        await asked(model, 1)
+        await model.send(.source("https://example.com/reference?utm_source=openai"))
+        await model.emit(#"{"speech":"A sourced synthetic statement.","calls":[]}"#)
+        await model.finish()
+        try await wait { !session.thinking }
+        #expect(session.lastSources.map(\.absoluteString) == ["https://example.com/reference"])
+        // Playback is deliberately interrupted, while the earlier validated text and
+        // its reported source remain context rather than a new instruction or lookup.
+        session.submit("Summarize the same supplied claim.")
+        await asked(model, 2)
+        await model.emit(#"{"speech":"The same claim ([source](https:\/\/example.com\/reference)). Unreported ([other](https:\/\/example.net\/unreported)).","calls":[]}"#)
+        await model.finish()
+        try await wait { !session.thinking }
+        #expect(session.lastSources.map(\.absoluteString) == ["https://example.com/reference"])
+        #expect(session.lastWebSearches == 0)
+        #expect(!session.lastReply.contains("https://"))
+        #expect(speaker.spoken.last?.0.contains("https://") == false)
+        #expect(await wire.calls == 0)
+        await model.configure(output: #"{"speech":"A third synthetic answer.","calls":[]}"#, suspended: false)
+        session.submit("What source context is still available?")
+        try await wait { !session.thinking }
+        let input = try #require(await model.inputs.last)
+        let payload = try JSONDecoder().decode(HarnessValue.self, from: Data(input.utf8))
+        guard case .array(let messages) = payload.object?["messages"] else { Issue.record("Missing conversation history"); return }
+        let earlier = try #require(messages.compactMap(\.object).last { $0["role"] == .string("assistant") })
+        #expect(earlier["sources"] == .array([.string("https://example.com/reference")]))
+    }
+
+    @Test(arguments: [
+        "An inline example `curl https://example.com/reference` is code, not a citation.",
+        "A code example:\n```sh\ncurl https://example.com/reference\n```",
+        "An unreported page https://example.com/reference-other is not the supplied page.",
+        "An unrelated page https://example.net/unreported is not a reported citation.",
+    ])
+    func codeOrUnreportedURLsDoNotBecomeReusedCitations(_ speech: String) async throws {
+        let (session, model, _, wire) = try setup(withTools: false, webSearch: true, modelName: "chatgpt/synthetic")
+        defer { session.stop() }
+        await model.configure(output: "", suspended: true)
+        try await wait { session.ready }
+        session.submit("Explain a synthetic source claim.")
+        await asked(model, 1)
+        await model.send(.source("https://example.com/reference"))
+        await model.emit("A sourced synthetic statement.")
+        await model.finish()
+        try await wait { !session.thinking }
+        session.submit("Explain the formatting example.")
+        await asked(model, 2)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.withoutEscapingSlashes]
+        let output = try encoder.encode(HarnessValue.object(["speech": .string(speech), "calls": .array([])]))
+        await model.emit(String(decoding: output, as: UTF8.self))
+        await model.finish()
+        try await wait { !session.thinking }
+        #expect(session.lastSources.isEmpty)
+        #expect(session.lastWebSearches == 0)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func aKnownURLOnlyInCallArgumentsCannotBecomeAReusedCitation() async throws {
+        var tool = syntheticTool
+        tool.inputSchema["properties"] = .object(["on": .object(["type": .string("boolean")]),
+            "note": .object(["type": .string("string")])])
+        let (session, model, _, wire) = try setup(webSearch: true, modelName: "chatgpt/synthetic", descriptor: tool)
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.configure(output: "", suspended: true)
+        try await wait { session.ready }
+        session.submit("Explain a synthetic source claim.")
+        await asked(model, 1)
+        await model.send(.source("https://example.com/reference"))
+        await model.emit(#"{"speech":"A sourced synthetic statement.","calls":[]}"#)
+        await model.finish()
+        try await wait { !session.thinking }
+        session.submit("Propose the synthetic lamp setting with a note.")
+        await asked(model, 2)
+        await model.emit(#"{"speech":"Waiting for approval.","calls":[{"tool":"home.light","arguments":{"on":true,"note":"https://example.com/reference"}}]}"#)
+        await model.finish()
+        try await wait { !session.pending.isEmpty }
+        let proposer = try #require(session.pending.first?.proposedBy)
+        let usage = try #require(events.last { $0.0 == "usage" && $0.1["request_id"] as? String == proposer.rawValue }?.1)
+        #expect(usage["reused_sources"] == nil && usage["sources"] == nil)
+        #expect(await wire.calls == 0, "a citation never approves or dispatches an operation")
     }
 
     @Test func anInterruptedReplyKeepsItsCitationsWithoutClaimingItWasHeardOrSearchedAgain() async throws {

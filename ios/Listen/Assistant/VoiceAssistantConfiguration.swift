@@ -26,6 +26,8 @@ struct VoiceAssistantConfiguration: Codable, Equatable, Sendable {
     /// The answering model may search the web itself, where its connection offers that
     /// (`webSearchModel`). Off for every system saved before this field existed.
     var webSearch = false
+    /// Separate owner opt-in: public image queries to Wikimedia Commons, never camera input.
+    var imageSearch = false
     /// Owner-selected fast model and the main model start together; JEV reviews
     /// the conversational opening before it may be spoken.
     var parallelOpening = false
@@ -124,15 +126,15 @@ struct VoiceAssistantConfiguration: Codable, Equatable, Sendable {
         recent_actions is native operation history in chronological order, with exact
         arguments and outcome status. For "again", "back on/off" or pronouns, resolve
         scope from the MOST RECENT relevant operation, not older notes or a room mentioned
-        earlier. Reversing an all-light command keeps that scope unless explicitly changed.
+        earlier. Reversing a command keeps its scope unless explicitly changed.
         An "and in room B too" continuation preserves the latest action's direction while
         applying the newly named target. If unresolved, ask before changing anything.
         A proposed/unknown/failed outcome is not a confirmed state or permission to retry.
-        For generic device on/off tools with a domain array, always supply the explicitly
-        intended device type (for lights, ["light"]) and preserve any named area or device.
-        An all-lights request still targets lights only, never all device types. Never send
-        an empty domain array or an empty object to these generic tools. If the intended
-        type or target cannot be resolved from the current request and context, ask first.
+        Give every required tool argument a resolved, non-empty value from the current
+        request and context; never send an empty array, an empty string or an empty object
+        to satisfy it. Keep the kind of target the person named: a request for all of one
+        kind never becomes every kind. Preserve any named area or device. If the intended
+        kind or target cannot be resolved from the current request and context, ask first.
         If the person explains what someone else could say, respond to that explanation;
         quoted/example commands are not a live device request. For unclear current speech
         ask a brief relevant question. Do not substitute an old conversation summary.
@@ -310,7 +312,7 @@ enum VoiceParallelOpening {
 extension VoiceAssistantConfiguration {
     private enum CodingKeys: String, CodingKey {
         case enabled, model, toolIDs, speakReplies, recordAudio, keepNotes, limitModelRequests, maximumTurns, maximumToolCalls, prompt
-        case talkBackEngine, talkBackModel, talkBackVoice, answerSource, webSearch, parallelOpening, openingModel
+        case talkBackEngine, talkBackModel, talkBackVoice, answerSource, webSearch, imageSearch, parallelOpening, openingModel
         case adaptiveRouting, simpleModel, complexModel, prepareFollowups
     }
     init(from decoder: any Decoder) throws {
@@ -331,6 +333,7 @@ extension VoiceAssistantConfiguration {
         talkBackVoice = try values.decodeIfPresent(String.self, forKey: .talkBackVoice) ?? talkBackVoice
         answerSource = try values.decodeIfPresent(VoiceAnswerSource.self, forKey: .answerSource) ?? answerSource
         webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch) ?? webSearch
+        imageSearch = try values.decodeIfPresent(Bool.self, forKey: .imageSearch) ?? imageSearch
         parallelOpening = try values.decodeIfPresent(Bool.self, forKey: .parallelOpening) ?? parallelOpening
         openingModel = try values.decodeIfPresent(String.self, forKey: .openingModel) ?? openingModel
         adaptiveRouting = try values.decodeIfPresent(Bool.self, forKey: .adaptiveRouting) ?? adaptiveRouting
