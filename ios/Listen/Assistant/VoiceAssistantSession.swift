@@ -5,6 +5,7 @@ import Observation
 @MainActor @Observable
 final class VoiceAssistantSession {
     private(set) var state: ConversationState
+    let images: AssistantImageSearch
     private(set) var lastUser = ""
     private(set) var lastReply = ""
     private(set) var lastReplyID: ConversationResponseID?
@@ -150,12 +151,13 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var noteStarted = false
     @ObservationIgnored private var earlySpeech: [UInt64: TranscriptSegment] = [:]
     /// The person's turn so far, by recogniser segment, until a pause ends it (`heardQuiet`).
-    @ObservationIgnored private var turn: [(segment: UInt64, text: String, recognizedWords: [String], isFinal: Bool)] = []
+    @ObservationIgnored private var turn: [(segment: UInt64, text: String, recognizedWords: [String], isFinal: Bool, source: TranscriptSegment)] = []
     @ObservationIgnored private var turnPrefix: String?
     @ObservationIgnored private var turnRevision = 0
     @ObservationIgnored private var turnSpeaker = SpeakerLabel.unknown
     @ObservationIgnored private var turnChangedAt = 0.0
     /// Words of each recogniser segment that earlier turns already sent.
+    @ObservationIgnored private var recognitionCommits = RecognitionCommitGuard()
     @ObservationIgnored private var sentWords: [UInt64: Int] = [:]
     @ObservationIgnored private var sentText: [UInt64: [String]] = [:]
     @ObservationIgnored private var consumedWithoutTurn: Set<UInt64> = []
@@ -208,7 +210,9 @@ final class VoiceAssistantSession {
          now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
          openingModel: String? = nil, openingReviewer: (any ModelClient)? = nil,
          inputEncoder: @escaping (HarnessValue) throws -> String = VoiceTurnInput.encode,
-         earlyActionsEnabled: Bool = true) {
+         earlyActionsEnabled: Bool = true,
+         imageSearch: @escaping @Sendable (String) async throws -> [WebImageResult] = { try await WebImageSearch().search(query: $0) }) {
+        images = AssistantImageSearch(search: imageSearch)
         self.now = now
         self.openingModel = openingModel?.isEmpty == false && openingModel != model ? openingModel : nil
         self.openingReviewer = openingReviewer
@@ -444,6 +448,19 @@ final class VoiceAssistantSession {
             guard !Task.isCancelled, active else { return }
             tools = resolved.tools
             missing = resolved.missing
+            if configuration.imageSearch {
+                if tools.contains(where: { $0.capability == AssistantImageSearch.capability }) {
+                    // An imported alias never shadows the built-in executor or gains its grant.
+                    tools.removeAll { $0.capability == AssistantImageSearch.capability }
+                    missing.append(AssistantImageSearch.capability.rawValue)
+                } else {
+                    tools.append(images.tool(language: topic.language, mayPresent: { [weak self] request in
+                        guard let self, self.active, !self.paused, let response = request.proposedBy,
+                              let turn = self.state.response(response)?.inReplyTo else { return false }
+                        return self.state.turns.last(where: { $0.status == .committed })?.id == turn
+                    }))
+                }
+            }
             gateway = ConversationToolGateway(session: state.binding.session, tools: tools.compactMap(\.registered),
                 standingGrants: Set(tools.filter(\.standing).map(\.capability)), maximumOperations: configuration.maximumToolCalls)
             for tool in tools { send(.capabilityReported(tool.capability, .available)) }
@@ -467,6 +484,14 @@ final class VoiceAssistantSession {
             if turn.isEmpty { turnPrefix = nil; finishing = nil }
             hearing = inputSpeaking || !turn.isEmpty
             record?("voice_ignored", ["reason": "no microphone speech", "chars": segment.text.count])
+            return
+        }
+        switch recognitionCommits.observe(segment: segment.segmentID, start: segment.startMs, end: segment.endMs,
+                                           revision: segment.revision, text: segment.text) {
+        case .untracked: break
+        case .replay: return
+        case .changed(let turns):
+            recognitionChanged(segment, turns: turns)
             return
         }
         if segment.isFinal {
@@ -555,6 +580,7 @@ final class VoiceAssistantSession {
         send(.transcriptRevised(turn: id, revision: segment.revision, text: segment.text, speaker: segment.speaker))
         if segment.isFinal {
             lastUser = segment.text
+            rememberRecognition(segment, turn: id)
             send(.utteranceCommitted(turn: id, text: segment.text, speaker: segment.speaker))
         }
     }
@@ -659,13 +685,16 @@ final class VoiceAssistantSession {
         let index = turn.firstIndex { $0.segment == segment.segmentID }
         // A final result can contain exactly the same words as its draft.
         // Keep its completion state even when no text revision is needed.
-        if let index { turn[index].isFinal = segment.isFinal }
+        if let index {
+            turn[index].isFinal = segment.isFinal
+            turn[index].source = segment
+        }
         hearing = true
         if index.map({ turn[$0].text != fresh }) ?? true {
             if let index {
                 turn[index].text = fresh
                 turn[index].recognizedWords = words
-            } else { turn.append((segment.segmentID, fresh, words, segment.isFinal)) }
+            } else { turn.append((segment.segmentID, fresh, words, segment.isFinal, segment)) }
             turnSpeaker = segment.speaker
             turnChangedAt = now()
             turnRevision += 1
@@ -698,6 +727,7 @@ final class VoiceAssistantSession {
         record?("voice_turn_boundary", ["turn": id.rawValue, "state": "assembled",
             "segment_ids": turn.map { String($0.segment) }])
         for part in turn {
+            rememberRecognition(part.source, turn: id)
             sentWords[part.segment, default: 0] += part.text.split(whereSeparator: \.isWhitespace).count
             sentText[part.segment] = part.recognizedWords
         }
@@ -710,6 +740,50 @@ final class VoiceAssistantSession {
         turn = []
         turnPrefix = nil
         commit(text, turn: id, speaker: turnSpeaker)
+    }
+
+    private func rememberRecognition(_ segment: TranscriptSegment, turn: ConversationTurnID) {
+        recognitionCommits.committed(segment: segment.segmentID, start: segment.startMs, end: segment.endMs,
+                                    revision: segment.revision, text: segment.text, turn: turn.rawValue)
+    }
+
+    /// A rewrite of already committed audio is a correction notice, not new owner input.
+    /// Withdraw only work not dispatched; actual tool observations retain their own lifecycle.
+    private func recognitionChanged(_ segment: TranscriptSegment, turns: [String]) {
+        let affected = Set(turns.map(ConversationTurnID.init))
+        let responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
+        let operations = state.operations.filter { $0.request.proposedBy.map(responses.contains) == true }
+        for operation in operations where operation.request.capability == AssistantImageSearch.capability {
+            images.invalidate(operation: operation.request.id)
+        }
+        let dispatched = operations.filter { $0.state.wasDispatched }.count
+        var withdrawn = 0
+        for operation in operations where !operation.state.wasDispatched && !operation.state.isFinal {
+            pending.removeAll { $0.id == operation.request.id }
+            send(.operationWithdrawn(operation: operation.request.id))
+            if let outcome = state.operation(operation.request.id)?.state, outcome == .cancelledBeforeDispatch(.withdrawn) {
+                record?("voice_operation", VoiceTrace.operation(outcome).merging([
+                    "id": operation.request.id.rawValue, "source": "recognition_revision"]) { _, new in new })
+                withdrawn += 1
+            }
+        }
+        for response in responses { send(.interrupted(response: response)) }
+        localSequences.removeAll { responses.contains($0.id) }
+        waitingWorkReplies.removeAll { responses.contains($0.root) }
+        preparationTask?.cancel(); preparationTask = nil
+        preparationEpoch += 1
+        prepared = .init(); preparedFillers.removeAll()
+        turn.removeAll { $0.segment == segment.segmentID }
+        if turn.isEmpty { turnPrefix = nil; finishing = nil }
+        hearing = inputSpeaking || !turn.isEmpty
+        record?("voice_input_revision", ["state": "superseded_committed_audio", "segment_id": String(segment.segmentID),
+            "revision": segment.revision, "start_ms": segment.startMs, "end_ms": segment.endMs,
+            "affected_turn_ids": turns, "withdrawn_operations": withdrawn, "dispatched_operations": dispatched])
+        failure = dispatched == 0
+            ? localized("The recognizer changed words from the same audio. I stopped unsent work. Please say the complete request again.",
+                        "Die Spracherkennung hat denselben Audioabschnitt korrigiert. Noch nicht gesendete Aufträge sind gestoppt. Bitte sage den vollständigen Wunsch noch einmal.")
+            : localized("The recognizer changed a request after an action was sent. Unsent work is stopped; sent actions were not undone. Please check the result before making a new request.",
+                        "Die Spracherkennung hat einen Auftrag nach dem Absenden einer Aktion korrigiert. Nicht gesendete Aufträge sind gestoppt; gesendete Aktionen wurden nicht rückgängig gemacht. Bitte prüfe das Ergebnis vor einem neuen Auftrag.")
     }
 
     private func commit(_ text: String, turn id: ConversationTurnID, speaker: SpeakerLabel) {
@@ -734,6 +808,7 @@ final class VoiceAssistantSession {
     }
 
     func interrupt(preservingPreparation: Bool = false, preservingScheduledWork: Bool = false) {
+        if !preservingScheduledWork { images.cancel() }
         preparationTask?.cancel(); preparationTask = nil
         preparationEpoch += 1
         if !preservingPreparation { prepared = .init(); preparedFillers.removeAll() }
@@ -967,6 +1042,7 @@ final class VoiceAssistantSession {
     }
 
     private func request(_ turn: ConversationTurn, refreshingObservation: Bool = false) {
+        if !refreshingObservation { images.cancel() }
         lastToolDetail = nil
         if !refreshingObservation { record?("voice_user", ["text": turn.text, "turn": turn.id.rawValue, "state_kind": "committed"]) }
         // Interrupt old generation, while already dispatched tools keep their own state.
@@ -1095,6 +1171,13 @@ final class VoiceAssistantSession {
             var searches = 0
             var sources: [URL] = []
             var reusedSources: [URL] = []
+            func retainCitations(from speech: String) {
+                for url in AssistantCitations.reused(in: speech, known: reusableSources)
+                    where sources.count < 8 && !sources.contains(url) {
+                    sources.append(url)
+                    reusedSources.append(url)
+                }
+            }
             defer {
                 if !ownsMainReservation {
                     if let cost { reportedCostUSD += cost }
@@ -1213,16 +1296,10 @@ final class VoiceAssistantSession {
                     VoiceTiming.note("voice_dropped", ["state": active ? "no longer generating" : "inactive", "request_id": response.rawValue])
                     return
                 }
-                // A current reply can explicitly cite a page supplied by an earlier
-                // provider event without making a new search. Preserve that citation,
-                // but never infer a fresh lookup or accept an unknown generated URL.
-                for url in reusableSources where available.isEmpty && sources.count < 8 && !sources.contains(url) && output.contains(url.absoluteString) {
-                    sources.append(url)
-                    reusedSources.append(url)
-                }
                 if available.isEmpty {
                     let reply = try directReply.finish()
                     if refreshAfterObservation(turn, response: response, since: observationVersion, alreadyRefreshed: refreshingObservation) { return }
+                    retainCitations(from: directReply.citationText ?? "")
                     outcome = "completed"
                     appendReply(bufferedDirectSentences + reply.remaining, response: response, started: &streamingStarted)
                     partialReply = nil
@@ -1262,6 +1339,7 @@ final class VoiceAssistantSession {
                     }
                     outcome = "completed"
                     if decision.calls.isEmpty {
+                        retainCitations(from: decision.speech)
                         let speech = searchesWeb ? AssistantReplyText.withoutLinks(decision.speech) : decision.speech
                         history.append(assistantMessage(speech, sources: sources, response: response))
                         say(speech, response: response)
@@ -1868,12 +1946,7 @@ final class VoiceAssistantSession {
     /// A web page a provider cited, if it is one a person can open: http or https, no
     /// credentials in it, of ordinary length. The mark OpenAI adds to its links is left out.
     static func source(_ address: String) -> URL? {
-        guard address.utf8.count <= 2048, var parts = URLComponents(string: address),
-              ["https", "http"].contains(parts.scheme?.lowercased() ?? ""), parts.user == nil, parts.password == nil,
-              parts.host?.isEmpty == false else { return nil }
-        parts.queryItems = parts.queryItems?.filter { $0.name != "utm_source" || $0.value != "openai" }
-        if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
-        return parts.url
+        AssistantCitations.source(address)
     }
 
     private func assistantMessage(_ text: String, sources: [URL], response: ConversationResponseID) -> HarnessValue {

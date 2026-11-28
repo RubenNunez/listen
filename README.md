@@ -33,6 +33,8 @@ Microphone → on-device recognition → your selected model(s) → on-device vo
   owner-controlled standing permissions. Tool results are reported as observations.
 - **Context:** topics, instructions and locally saved conversation history that you control.
 - **Visibility:** inspect model/tool activity in the recording timeline.
+- **Images:** an optional [Commons image search and source-linked gallery](docs/INTERNET_IMAGES.md)
+  for requests such as “Zeig mir Bilder von den Alpen.” Image display is separate from voice input.
 
 Here, **local audio** means the speech recognition and synthesis path runs on your
 device after required assets are downloaded. If you select a cloud reasoning model,

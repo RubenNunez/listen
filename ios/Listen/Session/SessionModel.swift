@@ -826,7 +826,7 @@ final class SessionModel {
                         language: topic.language,
                         refiner: assistant == nil ? WhisperRefiner(language: topic.language, glossary: glossary, voice: system.config.voice) : nil,
                         answers: answers, speakerWindowSeconds: system.config.voice.speakerWindowSeconds,
-                        expected: material.terms)
+                        expected: material.terms, framing: assistant == nil ? .sentences : .utterance)
                     local.onTrace = { [weak self] trace in self?.record(trace) }
                     local.onStatus = { [weak self] text in self?.stageStatus.append(text) }
                     local.onNames = { [weak self] names in

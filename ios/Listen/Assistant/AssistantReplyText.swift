@@ -9,6 +9,8 @@ struct AssistantReplyText {
     private var pending = ""
     private var lead = ""
     private var released = false
+    /// Format-validated speech before link cleanup; never serialized JSON or call arguments.
+    private(set) var citationText: String?
     /// Plain text is spoken as it arrives. False where the reply must be JSON.
     private let speaksText: Bool
     /// A reply that may come from a web search: its links and citation marks are left out.
@@ -36,6 +38,7 @@ struct AssistantReplyText {
     }
 
     mutating func append(_ text: String) throws -> [String] {
+        citationText = nil
         raw += text
         guard raw.utf8.count <= 32_768 else { throw MCPFailure.tooLarge }
         if format == .undecided, let first = raw.first(where: { !$0.isWhitespace }) {
@@ -70,10 +73,12 @@ struct AssistantReplyText {
             let decision = try AssistantDecision.read(raw, tools: [:])
             let speech = tidy(decision.speech)
             guard !speech.isEmpty else { throw MCPFailure.invalidResponse }
+            citationText = decision.speech
             return (speech, [speech])
         }
         let text = tidy(raw)
         guard !text.isEmpty else { throw MCPFailure.invalidResponse }
+        citationText = raw
         let tail = tidy((lead.isEmpty ? "" : lead + " ") + pending)
         lead = ""
         pending = ""

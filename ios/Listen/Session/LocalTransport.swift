@@ -16,6 +16,9 @@ import Speech
 /// target phone are unobserved.
 @MainActor
 final class LocalTransport: Transport {
+    /// Voice turns retain the provider's whole revisable utterance. Interview
+    /// refinement still needs independently streamed sentence segments.
+    enum Framing { case sentences, utterance }
     var onEvent: ((TransportEvent) -> Void)?
 
     private let language: Language
@@ -130,10 +133,15 @@ final class LocalTransport: Transport {
 
     /// Terms the topic's files name, given to Apple's recogniser as words to expect.
     private let expected: [String]
+    private let reportingOptions: Set<SpeechTranscriber.ReportingOption>
+    private let framing: Framing
 
     init(language: Language, refiner: (any SegmentRefiner)? = nil, answers: AnswerEngine? = nil, speakerWindowSeconds: Double = 600,
-         expected: [String] = []) {
+         expected: [String] = [], framing: Framing = .sentences,
+         reportingOptions: Set<SpeechTranscriber.ReportingOption> = [.volatileResults, .fastResults]) {
         self.expected = expected
+        self.reportingOptions = reportingOptions
+        self.framing = framing
         windowSeconds = max(30, speakerWindowSeconds)
         historySeconds = max(30, speakerWindowSeconds) + 30
         self.language = language
@@ -250,7 +258,7 @@ final class LocalTransport: Transport {
                     throw CocoaError(.featureUnsupported)
                 }
                 let transcriber = SpeechTranscriber(
-                    locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults],
+                    locale: locale, transcriptionOptions: [], reportingOptions: reportingOptions,
                     attributeOptions: [.audioTimeRange])
                 if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                     print("[Listen] downloading speech model for \(locale.identifier)")
@@ -309,12 +317,19 @@ final class LocalTransport: Transport {
         return marks
     }
 
-    /// The recogniser reports one growing text until a long pause. Sentences
+    /// Voice mode keeps one identity until the provider actually finalizes it:
+    /// punctuation in volatile text is not evidence that earlier words are fixed.
+    /// In sentence mode the recogniser reports one growing text until a long pause. Sentences
     /// that are complete are passed on as finished segments right away, so the
     /// feed shows one line per sentence and later stages can start early. The
     /// price: if the recogniser later revises a sentence already passed on,
     /// that revision is not shown.
-    private func heard(_ text: String, isFinal: Bool, marks: [(characters: Int, end: Double)] = [], audioEnd: Double) {
+    func heard(_ text: String, isFinal: Bool, marks: [(characters: Int, end: Double)] = [], audioEnd: Double) {
+        if case .utterance = framing {
+            let analysed = min(audioEnd, Double(fedSamples) / WireProtocol.sampleRate)
+            emitSegment(text.trimmingCharacters(in: .whitespacesAndNewlines), isFinal: isFinal, endTime: analysed)
+            return
+        }
         let (complete, rest) = Self.sentences(in: text)
         let ends = Self.sentenceEnds(in: text)
         // Word timings only come with the final result after a long pause. Until

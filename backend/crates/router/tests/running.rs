@@ -17,15 +17,23 @@ fn options(home: &std::path::Path, port: u16) -> Options {
     }
 }
 
-/// A port nobody uses right now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+/// Let the router bind its own ephemeral port atomically. Probing then releasing
+/// a "free" port leaves a window in which a parallel test can take it.
+async fn start_router(o: Options) -> Running {
+    assert_eq!(o.port, Some(0), "fixed/occupied-port tests use Running::start directly");
+    let router = Running::start(o).await.unwrap();
+    // Settings intentionally reject port zero. Keep synthetic stored settings in
+    // sync with the already bound port before tests exercise settings mutations.
+    let mut settings = router.settings();
+    settings.port = router.port;
+    router.save_settings(settings, false).unwrap();
+    router
 }
 
 #[tokio::test]
 async fn start_and_stop_leave_no_process() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     assert!(router.claude.found, "the fake answers --version");
     assert_eq!(router.snapshot().pairing.phase, "none", "no code before anybody asked for one");
     assert!(router.new_link().starts_with("listen://pair?"));
@@ -49,6 +57,28 @@ async fn start_and_stop_leave_no_process() {
     // A process still running in the topic folder would hold it on Windows; it can be renamed only once all have ended.
     let topics = home.path().join("topics");
     std::fs::rename(topics.join("demo"), topics.join("moved")).expect("no process holds the topic folder");
+}
+
+#[tokio::test]
+async fn ephemeral_fixtures_have_distinct_bound_ports_and_valid_settings() {
+    let first_home = tempfile::tempdir().unwrap();
+    let second_home = tempfile::tempdir().unwrap();
+    let (first, second) = tokio::join!(
+        start_router(options(first_home.path(), 0)),
+        start_router(options(second_home.path(), 0))
+    );
+    assert_ne!(first.port, 0);
+    assert_ne!(second.port, 0);
+    assert_ne!(first.port, second.port, "both ports remain bound at the same time");
+    for router in [&first, &second] {
+        assert_eq!(router.settings().port, router.port);
+        assert_eq!(router.snapshot().port, router.port);
+        assert!(!router.save_settings(router.settings(), false).unwrap().restart_needed);
+        // A TLS handshake confirms this is the serving port, not just a settings value.
+        let _ = client(router).await;
+    }
+    first.stop().await;
+    second.stop().await;
 }
 
 #[tokio::test]
@@ -83,7 +113,7 @@ fn with<T>(token: &str, message: T) -> Request<T> {
 #[tokio::test]
 async fn snapshot_shows_tools_devices_and_link() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut client = client(&router).await;
     // The window is visible: a watched code is shown.
     router.pairing_seen();
@@ -123,9 +153,9 @@ async fn snapshot_shows_tools_devices_and_link() {
 #[tokio::test]
 async fn missing_claude_is_not_ready() {
     let home = tempfile::tempdir().unwrap();
-    let mut o = options(home.path(), free_port());
+    let mut o = options(home.path(), 0);
     o.claude = Some(home.path().join("no-such-claude"));
-    let router = Running::start(o).await.unwrap();
+    let router = start_router(o).await;
     let snapshot = router.snapshot();
     assert!(!snapshot.ready);
     assert!(snapshot.problem.unwrap().contains("claude"));
@@ -136,7 +166,7 @@ async fn missing_claude_is_not_ready() {
 #[tokio::test]
 async fn removed_device_is_refused() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut client = client(&router).await;
     let token = client
         .pair(PairRequest { code: code_of(&router.new_link()), device_name: "Mac".into() })
@@ -159,7 +189,7 @@ async fn removed_device_is_refused() {
 #[tokio::test]
 async fn a_new_link_replaces_the_code() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut client = client(&router).await;
     let first = router.new_link();
     let second = router.new_link();
@@ -174,7 +204,7 @@ async fn a_new_link_replaces_the_code() {
 #[tokio::test]
 async fn the_owner_asking_again_shows_a_code_after_a_pairing() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut client = client(&router).await;
     router.pairing_seen();
     let first = router.snapshot().pairing.link;
@@ -194,7 +224,7 @@ async fn widening_needs_confirmation() {
     use listen_router::config::Access;
     use listen_router::settings::SettingsError;
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut wider = router.settings();
     wider.claude.access = Access::Commands;
     match router.save_settings(wider.clone(), false) {
@@ -214,9 +244,12 @@ async fn widening_needs_confirmation() {
 #[tokio::test]
 async fn port_change_needs_restart() {
     let home = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut s = router.settings();
-    s.port = free_port();
+    // This test saves a different port; it does not restart or bind that port.
+    let target = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    s.port = target.local_addr().unwrap().port();
+    assert_ne!(s.port, router.port);
     assert!(router.save_settings(s, false).unwrap().restart_needed);
     router.stop().await;
 }
@@ -225,7 +258,7 @@ async fn port_change_needs_restart() {
 async fn topics_lists_folders_and_sessions() {
     let home = tempfile::tempdir().unwrap();
     let own = tempfile::tempdir().unwrap();
-    let router = Running::start(options(home.path(), free_port())).await.unwrap();
+    let router = start_router(options(home.path(), 0)).await;
     let mut s = router.settings();
     s.topic_folders.insert("project".into(), own.path().to_path_buf());
     router.save_settings(s, true).unwrap();

@@ -20,6 +20,12 @@ reasoning. Interruption, sentence buffering and presentation cues coordinate
 playback and visible text. Presentation cues are not precise phoneme alignment
 or proof that a complete answer was heard.
 
+Owner-enabled `listen.web_images` is a native read-only presentation tool, separate
+from MCP server bindings. `AssistantImageSearch` scopes metadata to the current
+operation; `AssistantImageGallery` loads bounded Wikimedia previews and links to
+the source files. Image bytes are visual output and never model input. See
+[Internet images](INTERNET_IMAGES.md) for data flow and lifecycle limits.
+
 ## Boundaries
 
 - Microphone input only in this source distribution; no capture of other apps.

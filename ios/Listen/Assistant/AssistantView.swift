@@ -109,6 +109,7 @@ struct AssistantView: View {
                         .padding(16).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 18))
                         .accessibilityIdentifier("assistant.localSequence")
                     }
+                    AssistantImageGallery(search: assistant.images, language: assistant.language)
                     sources
                     notices
                 }
