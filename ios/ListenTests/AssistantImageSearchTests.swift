@@ -73,17 +73,21 @@ import UniformTypeIdentifiers
         let gate = Gate(), item = fixture()
         let search = AssistantImageSearch(search: { await gate.find($0) })
         let native = try #require(search.tool(language: .de, mayPresent: { _ in true }).registered)
-        let first = Task { await native.execute(request("first")) }
+        let firstRequest = request("first"), secondRequest = request("second")
+        let first = Task { await native.execute(firstRequest) }
         for _ in 0..<200 { if await gate.has("first") { break }; await Task.yield() }
         try #require(await gate.has("first"))
         search.cancel()
-        let second = Task { await native.execute(request("second")) }
+        let second = Task { await native.execute(secondRequest) }
         for _ in 0..<200 { if await gate.has("second") { break }; await Task.yield() }
         try #require(await gate.has("second"))
+        search.invalidate(operation: firstRequest.id)
         await gate.release("first", results: [item]); _ = await first.value
         #expect(search.phase == .loading && search.query == "second" && search.results.isEmpty)
         await gate.release("second", results: [item]); _ = await second.value
         #expect(search.phase == .found && search.query == "second" && search.results == [item])
+        search.invalidate(operation: secondRequest.id)
+        #expect(search.phase == .cancelled && search.results.isEmpty)
         search.clear(); #expect(search.phase == .idle && search.results.isEmpty)
     }
 

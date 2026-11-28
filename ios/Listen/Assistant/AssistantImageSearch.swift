@@ -11,6 +11,7 @@ final class AssistantImageSearch {
     private(set) var results: [WebImageResult] = []
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var task: Task<[WebImageResult], Error>?
+    @ObservationIgnored private var owner: ConversationOperationID?
     @ObservationIgnored private let search: @Sendable (String) async throws -> [WebImageResult]
 
     init(search: @escaping @Sendable (String) async throws -> [WebImageResult] = {
@@ -23,7 +24,14 @@ final class AssistantImageSearch {
         phase = .cancelled
     }
 
-    func clear() { cancel(); results = []; query = ""; phase = .idle }
+    func clear() { cancel(); owner = nil; results = []; query = ""; phase = .idle }
+
+    /// A revised ASR turn can invalidate its own presentation after dispatch.
+    /// Never remove a newer unrelated search or claim an external action was undone.
+    func invalidate(operation: ConversationOperationID) {
+        guard owner == operation else { return }
+        cancel(); results = []; phase = .cancelled
+    }
 
     func tool(language: Language, mayPresent: @escaping @MainActor @Sendable (ConversationOperationRequest) -> Bool) -> AssistantTool {
         let descriptor = MCPTool(name: "web_images", description: "Search Wikimedia Commons for public images only when the user asks to see pictures. Pass a short public subject as query, never private notes or credentials. The app shows source-linked image cards; the result confirms found entries, not that previews loaded. Commons has limited coverage; do not claim an internet-wide search or invent image URLs. Images are not supplied to the model, so do not infer unseen visual details.", inputSchema: [
@@ -44,12 +52,14 @@ final class AssistantImageSearch {
         guard request.capability == Self.capability, request.arguments.count == 1,
               let value = request.arguments["query"], case .string(let raw) = value,
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              raw.count <= 200, !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              raw.count <= 200, raw.utf8.count <= 1024,
+              !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
               mayPresent(request) else {
             return report(wording("Die Bildersuche wurde nicht gestartet.", "The image search was not started."), language: language, success: false)
         }
         cancel()
         let current = UUID(); epoch = current
+        owner = request.id
         query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         results = []; phase = .loading
         let searchQuery = query, finder = search

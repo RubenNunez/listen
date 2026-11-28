@@ -753,6 +753,9 @@ final class VoiceAssistantSession {
         let affected = Set(turns.map(ConversationTurnID.init))
         let responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
         let operations = state.operations.filter { $0.request.proposedBy.map(responses.contains) == true }
+        for operation in operations where operation.request.capability == AssistantImageSearch.capability {
+            images.invalidate(operation: operation.request.id)
+        }
         let dispatched = operations.filter { $0.state.wasDispatched }.count
         var withdrawn = 0
         for operation in operations where !operation.state.wasDispatched && !operation.state.isFinal {
