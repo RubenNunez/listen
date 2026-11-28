@@ -4,7 +4,7 @@ import XCTest
 @MainActor final class TopicEditingUITests: XCTestCase {
     private func launch(fixture: UUID = UUID(), blockedStore: Bool = false, longList: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = ProcessInfo.processInfo.environment["LISTEN_UI_TEST_APP_ID"].map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
         app.launchArguments = ["-microphoneOn", "NO", "-recordRuns", "NO", "-topicUXFixture", fixture.uuidString]
         if blockedStore { app.launchArguments.append("-topicUXBlockedStore") }
         if longList { app.launchArguments.append("-topicUXLongList") }
