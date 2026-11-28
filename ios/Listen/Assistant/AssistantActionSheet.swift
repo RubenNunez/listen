@@ -94,6 +94,7 @@ struct AssistantActionSheet: View {
                 .padding(.horizontal, 24).padding(.vertical, 16)
                 .background(.regularMaterial)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistant.action.card")
         .accessibilityAction(.escape) { choose(allow: false) }
     }
