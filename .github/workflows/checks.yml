@@ -1,5 +1,5 @@
-# Checks that need no Apple toolchain, on every push to main and every pull request.
-# The Swift app needs Xcode 27.2 (see README); it is not built here.
+# Router/security checks on Linux and dependency-free Swift checks on macOS.
+# The full Swift app needs Xcode 27.2 (see README); it is not built here.
 name: Checks
 
 on:
@@ -15,6 +15,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  harness-config:
+    name: Portable Swift configuration checks
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift test --package-path ios/Tools/harness-config
+
   router:
     name: Router tests and clippy
     runs-on: ubuntu-24.04
