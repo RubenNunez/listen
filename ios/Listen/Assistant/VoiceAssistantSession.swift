@@ -5,6 +5,7 @@ import Observation
 @MainActor @Observable
 final class VoiceAssistantSession {
     private(set) var state: ConversationState
+    let images: AssistantImageSearch
     private(set) var lastUser = ""
     private(set) var lastReply = ""
     private(set) var lastReplyID: ConversationResponseID?
@@ -209,7 +210,9 @@ final class VoiceAssistantSession {
          now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
          openingModel: String? = nil, openingReviewer: (any ModelClient)? = nil,
          inputEncoder: @escaping (HarnessValue) throws -> String = VoiceTurnInput.encode,
-         earlyActionsEnabled: Bool = true) {
+         earlyActionsEnabled: Bool = true,
+         imageSearch: @escaping @Sendable (String) async throws -> [WebImageResult] = { try await WebImageSearch().search(query: $0) }) {
+        images = AssistantImageSearch(search: imageSearch)
         self.now = now
         self.openingModel = openingModel?.isEmpty == false && openingModel != model ? openingModel : nil
         self.openingReviewer = openingReviewer
@@ -445,6 +448,19 @@ final class VoiceAssistantSession {
             guard !Task.isCancelled, active else { return }
             tools = resolved.tools
             missing = resolved.missing
+            if configuration.imageSearch {
+                if tools.contains(where: { $0.capability == AssistantImageSearch.capability }) {
+                    // An imported alias never shadows the built-in executor or gains its grant.
+                    tools.removeAll { $0.capability == AssistantImageSearch.capability }
+                    missing.append(AssistantImageSearch.capability.rawValue)
+                } else {
+                    tools.append(images.tool(language: topic.language, mayPresent: { [weak self] request in
+                        guard let self, self.active, !self.paused, let response = request.proposedBy,
+                              let turn = self.state.response(response)?.inReplyTo else { return false }
+                        return self.state.turns.last(where: { $0.status == .committed })?.id == turn
+                    }))
+                }
+            }
             gateway = ConversationToolGateway(session: state.binding.session, tools: tools.compactMap(\.registered),
                 standingGrants: Set(tools.filter(\.standing).map(\.capability)), maximumOperations: configuration.maximumToolCalls)
             for tool in tools { send(.capabilityReported(tool.capability, .available)) }
@@ -737,6 +753,9 @@ final class VoiceAssistantSession {
         let affected = Set(turns.map(ConversationTurnID.init))
         let responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
         let operations = state.operations.filter { $0.request.proposedBy.map(responses.contains) == true }
+        for operation in operations where operation.request.capability == AssistantImageSearch.capability {
+            images.invalidate(operation: operation.request.id)
+        }
         let dispatched = operations.filter { $0.state.wasDispatched }.count
         var withdrawn = 0
         for operation in operations where !operation.state.wasDispatched && !operation.state.isFinal {
@@ -789,6 +808,7 @@ final class VoiceAssistantSession {
     }
 
     func interrupt(preservingPreparation: Bool = false, preservingScheduledWork: Bool = false) {
+        if !preservingScheduledWork { images.cancel() }
         preparationTask?.cancel(); preparationTask = nil
         preparationEpoch += 1
         if !preservingPreparation { prepared = .init(); preparedFillers.removeAll() }
@@ -1022,6 +1042,7 @@ final class VoiceAssistantSession {
     }
 
     private func request(_ turn: ConversationTurn, refreshingObservation: Bool = false) {
+        if !refreshingObservation { images.cancel() }
         lastToolDetail = nil
         if !refreshingObservation { record?("voice_user", ["text": turn.text, "turn": turn.id.rawValue, "state_kind": "committed"]) }
         // Interrupt old generation, while already dispatched tools keep their own state.

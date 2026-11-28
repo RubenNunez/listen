@@ -106,6 +106,7 @@ struct SystemPackage: Sendable {
             if conversation["talkBackVoice"] == nil { conversation["talkBackVoice"] = TalkBack.defaultVoice }
             if conversation["answerSource"] == nil { conversation["answerSource"] = VoiceAnswerSource.assistant.rawValue }
             if conversation["webSearch"] == nil { conversation["webSearch"] = false }
+            if conversation["imageSearch"] == nil { conversation["imageSearch"] = false }
             settings["conversation"] = conversation
         }
         let defaults = SystemConfig()

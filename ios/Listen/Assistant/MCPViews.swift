@@ -212,6 +212,10 @@ struct VoiceAssistantSettingsSection: View {
                 }
                 Toggle("Allow audio recording", isOn: binding(\.recordAudio))
                 webSearch
+                Toggle("Internetbilder suchen", isOn: binding(\.imageSearch))
+                    .accessibilityIdentifier("voice.imageSearch")
+                Text("Bildersuchen senden den Suchbegriff an Wikimedia Commons. Listen lädt bis zu vier Vorschaubilder mit Quelle und Lizenz. Dafür ist kein zusätzlicher API-Schlüssel nötig. Die Suche umfasst Commons, nicht das gesamte Internet.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Keep a session note", isOn: binding(\.keepNotes))
                 Toggle("Limit model requests per session", isOn: binding(\.limitModelRequests))
                 if system.configuration?.conversation?.limitModelRequests == true {

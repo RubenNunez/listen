@@ -20,13 +20,20 @@ struct MCPServerBinding: Codable, Identifiable, Equatable, Sendable {
 struct AssistantTool: Sendable {
     var capability: ConversationCapabilityID
     var descriptor: MCPTool
-    var client: MCPClient
+    var client: MCPClient? = nil
     var standing: Bool
     var binding: MCPServerBinding? = nil
     /// The server's MCP `instructions` for its tools, as bounded untrusted data.
     var guidance: String? = nil
+    /// A built-in read-only executor has no MCP binding, endpoint or stored token.
+    var nativeExecute: (@Sendable (ConversationOperationRequest) async -> ConversationToolObservation)? = nil
     var registered: RegisteredConversationTool? {
         guard let fields = descriptor.fields else { return nil }
+        if let nativeExecute {
+            guard client == nil, binding == nil else { return nil }
+            return .init(id: capability, fields: fields, required: descriptor.required, execute: nativeExecute)
+        }
+        guard let client else { return nil }
         return .init(id: capability, fields: fields, required: descriptor.required, execute: { [client, descriptor] request in
             await client.call(descriptor, arguments: request.arguments)
         })
