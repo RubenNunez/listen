@@ -7,7 +7,7 @@ struct CLIError: LocalizedError {
 
 /// Parsing is independent of audio and storage: invalid input cannot start a session.
 struct CLIArguments: Equatable {
-    enum Command: String { case interactive, topics, recordings, show, listen, paths, help }
+    enum Command: String { case interactive, topics, recordings, show, listen, paths, diagnostics, help }
     var command = Command.interactive
     var topic: String?
     var recording: String?
@@ -77,6 +77,7 @@ struct CLIArguments: Equatable {
     show <recording-id>             Read a recording's transcript and cards (no inference)
     listen [--topic <id/name>]      Start a microphone conversation in that topic
     paths                          Show the shared topic, system and recording paths
+    diagnostics                    Inspect this artifact's version and capabilities (no audio or settings)
     --json                         Emit newline-delimited JSON (diagnostics use stderr)
     --duration <seconds>            Stop the listen command after this many seconds
     --demo                         Fixed demo events; no microphone, models or saved run

@@ -34,7 +34,7 @@ done
 if [ "$mode" = -cli ]; then
   version=$(/usr/libexec/PlistBuddy -c 'Print :ListenCommandLineVersion' "$app/Contents/Info.plist" 2>/dev/null || true)
   if [ "$version" != 1 ]; then
-    echo 'This Listen build does not support the CLI. Rebuild with ios/Tools/build-cli.sh.' >&2
+    echo 'This launcher requires topic CLI protocol 1; the selected app declares a different or unknown protocol. Select a matching app or rebuild with ios/Tools/build-cli.sh. No app was started.' >&2
     exit 1
   fi
   exec "$app/Contents/MacOS/Listen" -cli "$@"
