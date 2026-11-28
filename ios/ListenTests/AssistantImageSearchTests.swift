@@ -142,4 +142,47 @@ import UniformTypeIdentifiers
         let decoded = try #require(WebImageDecoding.thumbnail(bytes as Data))
         #expect(decoded.width == 1280 && decoded.height == 640)
     }
+
+    private actor Lookups {
+        var queries: [String] = []
+        func add(_ query: String) { queries.append(query) }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["LISTEN_WEB_IMAGES_NATIVE_PROBE"] == "1"), .timeLimit(.minutes(1)))
+    func realModelChoosesTheEnabledNativeImageTool() async throws {
+        try #require(AudioCapture.physicalInputDisabled && TalkBack.muted)
+        let path = try #require(ProcessInfo.processInfo.environment["LISTEN_WEB_IMAGES_NATIVE_OUT"])
+        try #require(path.contains("/runs/"))
+        let model = ProcessInfo.processInfo.environment["LISTEN_WEB_IMAGES_NATIVE_MODEL"] ?? "chatgpt/gpt-6.2-sol"
+        try #require(model == "chatgpt/gpt-6.2-sol")
+        let root = URL.temporaryDirectory.appending(path: "image-probe-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MCPStore(file: root.appending(path: "mcp.json"), readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in })
+        let silent = Silent(), item = fixture("Synthetic Alpine preview"), lookups = Lookups()
+        var config = VoiceAssistantConfiguration(enabled: true)
+        config.imageSearch = true; config.keepNotes = false; config.speakReplies = false
+        config.limitModelRequests = true; config.maximumTurns = 1
+        var topic = Topic(name: "Public image lookup"); topic.language = .de
+        let session = VoiceAssistantSession(topic: topic,
+            system: try #require(ListenSystem.builtIns.first { $0.id == "voice-assistant" }),
+            configuration: config, client: ResponsesClient(), model: model, speaker: silent,
+            toolStore: store, modelTimeout: .seconds(35), makeSpeaker: { _ in silent }, releaseOtherVoices: { _ in },
+            imageSearch: { query in await lookups.add(query); return [item] })
+        defer { session.stop() }
+        session.start(store: store); try await wait { session.ready }
+        session.submit("Zeig mir bitte Bilder von den Alpen.")
+        let deadline = ContinuousClock.now + .seconds(40)
+        while ContinuousClock.now < deadline {
+            if session.failure != nil || session.images.phase == .found { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let queries = await lookups.queries
+        let observed = session.images.phase == .found && queries.count == 1 && queries[0].lowercased().contains("alp")
+        let report: [String: Any] = ["model": model, "input": "Zeig mir bitte Bilder von den Alpen.",
+            "queries": queries, "native_tool_chosen": observed, "model_requests": session.modelRequests,
+            "operation_count": session.state.operations.count, "session_failure": session.failure != nil,
+            "scope": "One typed public request through the real official model adapter and native registration, with injected synthetic image metadata. No actual image transfer, microphone, ASR, TTS, playback, device or deployment."]
+        try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys, .prettyPrinted]).write(to: URL(fileURLWithPath: path))
+        #expect(observed && session.modelRequests == 1 && session.pending.isEmpty)
+    }
 }
