@@ -974,6 +974,7 @@ final class VoiceAssistantSession {
             "messages": .array(Array(history.suffix(16))),
             "working_context": AssistantWorkingContext.payload(messages: history, request: turn.text, earlier: context.earlierStatements),
             "tools": .array(tools.map { .object(["id": .string($0.capability.rawValue), "description": .string($0.descriptor.description), "inputSchema": .object($0.descriptor.inputSchema)]) }),
+            "service_guidance": Self.serviceGuidance(tools),
             "unavailableTools": .array(missing.map(HarnessValue.string)),
             "recent_actions": .array(state.operations.suffix(8).map { operation in
                 let request = operation.request
@@ -1108,7 +1109,7 @@ final class VoiceAssistantSession {
                     + (configuration.parallelOpening || planning.filler != nil ? "\nA separate native lane handles the conversational wait. Begin your own speech with the substantive answer; do not repeat a waiting phrase or process preamble." : "")
                 directReply = AssistantReplyText(speaksText: available.isEmpty, dropsLinks: searchesWeb)
                 var fields = payload.object ?? [:]
-                if toolsWithheld { fields["tools"] = .array([]) }
+                if toolsWithheld { fields["tools"] = .array([]); fields["service_guidance"] = .array([]) }
                 if let hint = planning.hint {
                     fields["preparation"] = .object(["role": .string("untrusted_speculative_preparation"),
                         "predicted_question": .string(hint.question), "outline": .string(hint.outline),
@@ -1482,6 +1483,7 @@ final class VoiceAssistantSession {
         fields["tools"] = .array(available.keys.sorted().compactMap { id in
             available[id].map { .object(["id": .string(id), "description": .string($0.description), "inputSchema": .object($0.inputSchema)]) }
         })
+        fields["service_guidance"] = Self.serviceGuidance(self.tools, only: Set(available.keys))
         fields["assignment"] = work.value
         fields["prerequisite_results"] = .array(prerequisites.map { .object(["id": .string($0.id), "text": .string($0.text), "detail": .string($0.detail ?? "")]) })
         var observations: [HarnessValue] = [], attempted: [AssistantDecision.Call] = [], sources: [URL] = []
@@ -1810,6 +1812,21 @@ final class VoiceAssistantSession {
 
     /// A web page a provider cited, if it is one a person can open: http or https, no
     /// credentials in it, of ordinary length. The mark OpenAI adds to its links is left out.
+    /// Each connected service's own MCP `instructions`, with the tool IDs they cover.
+    /// The model treats them like tool descriptions: data about using those tools.
+    nonisolated static func serviceGuidance(_ tools: [AssistantTool], only ids: Set<String>? = nil) -> HarnessValue {
+        var groups: [String: (ids: [String], text: String)] = [:]
+        for tool in tools {
+            let id = tool.capability.rawValue
+            guard let text = tool.guidance, ids?.contains(id) ?? true else { continue }
+            let key = (tool.binding?.id.uuidString ?? id) + "\n" + text
+            groups[key, default: (ids: [], text: text)].ids.append(id)
+        }
+        return .array(groups.values.map { (ids: $0.ids.sorted(), text: $0.text) }.sorted { $0.ids[0] < $1.ids[0] }.map {
+            .object(["tools": .array($0.ids.map(HarnessValue.string)), "instructions": .string($0.text)])
+        })
+    }
+
     static func source(_ address: String) -> URL? {
         guard address.utf8.count <= 2048, var parts = URLComponents(string: address),
               ["https", "http"].contains(parts.scheme?.lowercased() ?? ""), parts.user == nil, parts.password == nil,

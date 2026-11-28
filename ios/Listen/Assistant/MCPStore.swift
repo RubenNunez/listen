@@ -23,6 +23,8 @@ struct AssistantTool: Sendable {
     var client: MCPClient
     var standing: Bool
     var binding: MCPServerBinding? = nil
+    /// The server's MCP `instructions` for its tools, as bounded untrusted data.
+    var guidance: String? = nil
     var registered: RegisteredConversationTool? {
         guard let fields = descriptor.fields else { return nil }
         return .init(id: capability, fields: fields, required: descriptor.required, execute: { [client, descriptor] request in
@@ -166,9 +168,11 @@ final class MCPStore {
                     }
                 }
                 let catalogue = try await client.listTools()
+                let guidance = await client.instructions()
                 for permission in selected {
                     guard let tool = catalogue.first(where: { $0.name == permission.tool }), tool.fields != nil else { continue }
-                    result.append(.init(capability: .init(permission.id), descriptor: tool, client: client, standing: permission.withoutConfirmation, binding: server))
+                    result.append(.init(capability: .init(permission.id), descriptor: tool, client: client, standing: permission.withoutConfirmation,
+                                        binding: server, guidance: guidance))
                     missing.remove(permission.id)
                 }
             } catch { /* Missing requirements stay unavailable; no alternative route is enabled. */ }
