@@ -86,6 +86,7 @@ struct VoicePreparation: Sendable, Equatable {
 }
 
 struct VoiceTaskPlan: Sendable {
+    static let minimumTierConfidence = 0.7
     enum Tier: String, Sendable { case luna, sol, astra }
     var tier: Tier
     var hint: Int?
@@ -145,7 +146,7 @@ struct VoiceTaskPlan: Sendable {
                   abs(values.reduce(0, +) - 1) <= 0.03, selected >= (values.max() ?? 0) - 0.001 else { return nil }
             return chosen
         }
-        guard let c = choice("complexity", allowed: ["luna", "sol", "astra"], threshold: 0.7), let tier = Tier(rawValue: c) else { throw MCPFailure.invalidResponse }
+        guard let c = choice("complexity", allowed: ["luna", "sol", "astra"], threshold: minimumTierConfidence), let tier = Tier(rawValue: c) else { throw MCPFailure.invalidResponse }
         let hintChoices = Set(["none"] + (0..<hintCount).map { "hint_\($0)" })
         let fillerChoices = Set(["none"] + (0..<fillerCount).map { "filler_\($0)" })
         let h = choice("prepared_hint", allowed: hintChoices, threshold: 0.85)?.replacingOccurrences(of: "hint_", with: "")
