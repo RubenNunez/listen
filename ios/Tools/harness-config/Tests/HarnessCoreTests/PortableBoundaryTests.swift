@@ -4,6 +4,9 @@ import Testing
 @Suite struct PortableConfigurationBoundary {
     @Test func voiceSettingsRequireTheRealNativeDecoderRatherThanAPortableSubstitute() throws {
         var value = try #require(JSONSerialization.jsonObject(with: Data(SystemConfig().json.utf8)) as? [String: Any])
+        value["conversation"] = NSNull()
+        let withoutVoice = try JSONSerialization.data(withJSONObject: value)
+        #expect(try JSONDecoder().decode(SystemConfig.self, from: withoutVoice).conversation == nil)
         value["conversation"] = ["enabled": false]
         let bytes = try JSONSerialization.data(withJSONObject: value)
         #expect(throws: NativeVoiceConfigurationRequired.self) { try JSONDecoder().decode(SystemConfig.self, from: bytes) }

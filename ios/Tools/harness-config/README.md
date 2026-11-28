@@ -14,7 +14,7 @@ swift test --package-path ios/Tools/harness-config --scratch-path /tmp/listen-ha
 The test target also links the actual `SystemConfig.swift`, so non-voice legacy
 migration is decoded through the current engine's settings type. The small
 `LegacyCompilationContext.swift` supplies the prompt-placeholder names and an
-explicitly unavailable voice-configuration boundary. Any legacy `conversation`
+explicitly unavailable voice-configuration boundary. Any non-null legacy `conversation`
 value is rejected by this portable target: it never substitutes voice/model
 defaults or claims to run the app's voice validator. Those configurations require
 the native `ListenTests` suite, which compiles the actual voice configuration and
