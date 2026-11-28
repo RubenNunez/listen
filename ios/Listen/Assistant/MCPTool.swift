@@ -6,6 +6,9 @@ struct MCPTool: Codable, Equatable, Sendable {
     var inputSchema: [String: HarnessValue]
     var title: String?
     var annotations: DisplayAnnotations?
+    /// Arguments the owner requires for this binding, beyond the server's schema
+    /// (`MCPToolPermission.requiredArguments`). Owner data, never read from the server.
+    var ownerRequired: Set<String> = []
 
     /// Only display metadata is retained, never annotation-based permissions.
     struct DisplayAnnotations: Codable, Equatable, Sendable {
@@ -32,9 +35,32 @@ struct MCPTool: Codable, Equatable, Sendable {
         if let annotations = object["annotations"]?.object {
             tool.annotations = .init(title: Self.displayLabel(annotations["title"]?.string))
         }
-        if tool.needsExplicitDomain, tool.fields != nil {
-            tool.inputSchema["required"] = .array(tool.required.sorted().map(HarnessValue.string))
+        return tool
+    }
+
+    /// This tool as the owner bound it. Each named argument the schema declares becomes
+    /// required and must be non-empty, and the schema the model sees says so. Names the
+    /// schema does not declare are ignored; nothing is added to what the server accepts.
+    func requiring(_ names: [String]) -> Self {
+        guard let properties = inputSchema["properties"]?.object else { return self }
+        let added = Set(names).filter { properties[$0] != nil }
+        guard !added.isEmpty else { return self }
+        var tool = self
+        tool.ownerRequired = added
+        var declared: [String] = []
+        if case .array(let values) = inputSchema["required"] { declared = values.compactMap(\.string) }
+        tool.inputSchema["required"] = .array((declared + added.subtracting(declared).sorted()).map(HarnessValue.string))
+        var next = properties
+        for name in added {
+            guard var field = next[name]?.object else { continue }
+            switch field["type"]?.string {
+            case "array": field["minItems"] = .integer(Int64(max(1, (field["minItems"]?.numeric ?? 0).rounded(.up))))
+            case "string": field["minLength"] = .integer(Int64(max(1, (field["minLength"]?.numeric ?? 0).rounded(.up))))
+            default: break
+            }
+            next[name] = .object(field)
         }
+        tool.inputSchema["properties"] = .object(next)
         return tool
     }
 
@@ -85,24 +111,21 @@ struct MCPTool: Codable, Equatable, Sendable {
         }
     }
 
-    /// Home Assistant's generic on/off tools otherwise accept an empty object,
-    /// which can fail or imply every device. Require an explicit device domain;
-    /// never infer a global scope or manufacture a default target in the executor.
-    private var needsExplicitDomain: Bool {
-        ["HassTurnOn", "HassTurnOff"].contains(name)
-            && inputSchema["properties"]?.object?["domain"]?.object?["type"] == .string("array")
-    }
-
     var required: Set<String> {
-        let declared: Set<String>
-        if case .array(let values) = inputSchema["required"] { declared = Set(values.compactMap(\.string)) }
-        else { declared = [] }
-        return needsExplicitDomain ? declared.union(["domain"]) : declared
+        if case .array(let values) = inputSchema["required"] { return Set(values.compactMap(\.string)) }
+        return []
     }
 
     func accepts(_ arguments: [String: ConversationValue]) -> Bool {
-        if needsExplicitDomain {
-            guard case .array(let domains) = arguments["domain"], !domains.isEmpty else { return false }
+        // An empty value never satisfies the owner's requirement, so a call cannot
+        // fall back to a server's broadest default by omitting its target.
+        for name in ownerRequired {
+            switch arguments[name] {
+            case nil: return false
+            case .string(let text)? where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: return false
+            case .array(let values)? where values.isEmpty: return false
+            default: break
+            }
         }
         guard let fields, required.isSubset(of: Set(arguments.keys)), Set(arguments.keys).isSubset(of: Set(fields.keys)) else { return false }
         for (name, value) in arguments {
@@ -137,6 +160,7 @@ struct MCPTool: Codable, Equatable, Sendable {
 }
 
 extension MCPTool {
+    /// `ownerRequired` is not encoded: it comes from the owner's binding each session.
     private enum CodingKeys: String, CodingKey { case name, description, inputSchema, title, annotations }
 
     /// Old cached descriptors have no display fields. Malformed optional hints

@@ -34,5 +34,12 @@ confirmation unless you deliberately grant a tool standing permission. HTTPS is
 required for non-loopback endpoints; localhost on a Mac is not the same host as
 localhost on an iPhone.
 
+Some servers leave every target argument of a switching tool optional, so an empty
+call can fall back to their broadest default, such as every device. Under the tool's
+binding, **Always require** marks such an argument as required for this connection:
+the model sees it as required, and a call without a non-empty value for it is not
+sent. Bindings saved before this option keep the former built-in rule (a device
+`domain` for two generic on/off tools) until you change the setting.
+
 Keep environment files, keys, recordings and device-pairing data out of the source
 directory and Git. Native account storage uses the app's configured secure stores.

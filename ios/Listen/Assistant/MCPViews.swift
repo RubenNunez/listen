@@ -20,6 +20,20 @@ struct MCPAccountSection: View {
     }
 }
 
+/// An argument the server leaves optional, which the owner may require for a binding.
+struct MCPRequiredArgumentChoice: Identifiable, Equatable {
+    var key: String
+    var label: String
+    var id: String { key }
+
+    static func optional(in tool: MCPTool) -> [Self] {
+        guard let properties = tool.inputSchema["properties"]?.object else { return [] }
+        return properties.keys.filter { !tool.required.contains($0) }.sorted().map { key in
+            .init(key: key, label: MCPTool.displayLabel(properties[key]?.object?["title"]?.string) ?? key)
+        }
+    }
+}
+
 private struct MCPServerEditor: View {
     let store: MCPStore
     let original: MCPServerBinding
@@ -43,6 +57,15 @@ private struct MCPServerEditor: View {
         Binding(get: { draft.permissions.first(where: { $0.tool == tool })?[keyPath: key] ?? fallback }, set: { value in
             guard let index = draft.permissions.firstIndex(where: { $0.tool == tool }) else { return }
             draft.permissions[index][keyPath: key] = value
+        })
+    }
+
+    private func requires(_ tool: String, _ argument: String) -> Binding<Bool> {
+        Binding(get: { draft.permissions.first(where: { $0.tool == tool })?.effectiveRequiredArguments.contains(argument) ?? false }, set: { on in
+            guard let index = draft.permissions.firstIndex(where: { $0.tool == tool }) else { return }
+            var names = Set(draft.permissions[index].effectiveRequiredArguments)
+            if on { names.insert(argument) } else { names.remove(argument) }
+            draft.permissions[index].requiredArguments = names.sorted()
         })
     }
 
@@ -98,6 +121,20 @@ private struct MCPServerEditor: View {
                         TextField("Capability ID for a system", text: permission(tool, \.id, fallback: ""))
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                         Toggle("Allow without asking each time", isOn: permission(tool, \.withoutConfirmation, fallback: false))
+                        if let schema = tools.first(where: { $0.name == tool }) {
+                            let choices = MCPRequiredArgumentChoice.optional(in: schema)
+                            if !choices.isEmpty {
+                                Text("Always require").font(.caption.weight(.semibold)).padding(.top, 4)
+                                ForEach(choices) { choice in
+                                    Toggle(choice.label, isOn: requires(tool, choice.key))
+                                }
+                                Text("A call without a value for a required detail is not sent, so it cannot fall back to the server's broadest default.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else if let names = draft.permissions.first(where: { $0.tool == tool })?.effectiveRequiredArguments, !names.isEmpty {
+                            Text("Always required: \(names.joined(separator: ", ")). Check the server to change this.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Button("Remove permission", role: .destructive) { draft.permissions.removeAll { $0.tool == tool } }
                     }
                 }
