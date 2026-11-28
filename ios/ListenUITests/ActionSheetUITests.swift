@@ -24,7 +24,10 @@ import XCTest
         XCTAssertTrue(deny.isHittable)
         XCTAssertEqual(allow.frame.minY, before.minY, accuracy: 2)
         deny.tap()
-        XCTAssertTrue(app.staticTexts["assistant.action.request.synthetic-2"].waitForExistence(timeout: 5))
+        let next = app.descendants(matching: .any)["assistant.action.request.synthetic-2"]
+        let appeared = next.waitForExistence(timeout: 5)
+        if !appeared { print("Synthetic approval hierarchy: \(app.debugDescription)") }
+        XCTAssertTrue(appeared)
         XCTAssertTrue(app.buttons["assistant.action.allow"].isHittable)
     }
 
