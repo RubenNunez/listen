@@ -2515,19 +2515,28 @@ private actor WorkWireDouble {
 
     @Test func quickLaunchRequiresAnActiveVoiceTopicAndConsumesItsRequestOnce() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "launch-tests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preferenceName = "launch-tests-\(UUID())"
+        let preferences = try #require(UserDefaults(suiteName: preferenceName))
+        defer { preferences.removePersistentDomain(forName: preferenceName) }
         let topics = TopicStore(file: root.appending(path: "topics.json"))
         let systems = SystemStore(file: root.appending(path: "systems.json"), current: SystemConfig())
-        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(store: topics, systems: systems) }
+        // Every active runnable topic now supports voice, including the initial General topic.
+        #expect(try AssistantLaunch.topic(store: topics, systems: systems, preferences: preferences).id == topics.selectedID)
+        var unavailable = topics.selected
+        unavailable.system = "missing-synthetic-system"
+        topics.upsert(unavailable)
+        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(store: topics, systems: systems, preferences: preferences) }
         var topic = Topic(name: "Synthetic voice")
         topic.system = "voice-assistant"
         topics.upsert(topic)
-        #expect(try AssistantLaunch.topic(topic.id, store: topics, systems: systems).id == topic.id)
+        #expect(try AssistantLaunch.topic(topic.id, store: topics, systems: systems, preferences: preferences).id == topic.id)
         let queue = AssistantLaunch()
         queue.launch(topic: topic.id)
         #expect(queue.take()?.topic == topic.id)
         #expect(queue.take() == nil)
         topic.archived = true; topics.upsert(topic)
-        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(topic.id, store: topics, systems: systems) }
+        #expect(throws: AssistantLaunchFailure.topic) { try AssistantLaunch.topic(topic.id, store: topics, systems: systems, preferences: preferences) }
     }
 
     // MARK: Web search and its acknowledgement
