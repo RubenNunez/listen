@@ -36,6 +36,9 @@ import XCTest
         let app = launch(largeText: true); defer { app.terminate() }
         XCTAssertTrue(app.buttons["assistant.action.allow"].isHittable)
         XCTAssertTrue(app.buttons["assistant.action.deny"].isHittable)
+        XCTAssertLessThanOrEqual(app.buttons["assistant.action.deny"].frame.maxY,
+                                 app.buttons["assistant.action.allow"].frame.minY,
+                                 "Accessibility layout stacks the two decisions without overlap")
     }
 
     func testWithdrawalBeforePresentationDoesNotBlockTheNextAction() {
