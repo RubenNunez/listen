@@ -14,7 +14,7 @@ import Testing
         let wav = try Data(contentsOf: URL(fileURLWithPath: path))
         try #require(wav.count >= 44 + WireProtocol.frameBytes * 60 && String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
         let pcm = wav.subdata(in: 44..<(44 + WireProtocol.frameBytes * 60))
-        let transport = LocalTransport(language: .de)
+        let transport = LocalTransport(language: .de, framing: .utterance)
         var ready = false, failure = false, phase = 0
         var segments: [(phase: Int, id: UInt64, start: UInt64, end: UInt64)] = []
         transport.onEvent = { event in

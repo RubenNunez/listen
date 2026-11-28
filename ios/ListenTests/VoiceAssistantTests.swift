@@ -1458,6 +1458,145 @@ private actor WorkWireDouble {
         #expect(await model.inputs.first?.contains("Ich brauche Milch und Brot.") == true)
     }
 
+    private func ranged(_ id: UInt64, _ text: String, end: UInt64 = 2000,
+                        final: Bool = false, revision: Int = 1) -> TranscriptSegment {
+        var segment = heard(id, text, final: final, revision: revision)
+        segment.startMs = 1000; segment.endMs = end
+        return segment
+    }
+
+    @Test func aSameRangeCorrectionBeforeCommitKeepsTheFullConstraint() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        await model.configure(output: "A synthetic answer.")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(1, "Set the synthetic lamp on."))
+        session.receive(ranged(1, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(await model.inputs.isEmpty)
+        clock = 1
+        session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "A synthetic answer." }
+        #expect(session.lastUser == "Do not set the synthetic lamp on.")
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func aSameRangeLateRewriteCancelsGenerationWithoutASecondRequest() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.configure(output: "", suspended: true)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(10, "Explain the synthetic example."))
+        clock = 1; session.heardQuiet(for: 1)
+        await asked(model, 1)
+        session.receive(ranged(10, "Do not explain the synthetic example.", final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        await model.finish()
+        try await wait { !session.thinking }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+        #expect(session.failure?.contains("recognizer changed") == true)
+        #expect(events.filter { $0.0 == "voice_input_revision" }.count == 1)
+        #expect(events.filter { $0.0 == "voice_user" }.count == 1)
+    }
+
+    @Test func aLateRewriteWithdrawsPendingConsentWithoutCallingItOwnerDenial() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(11, "Set the synthetic lamp on."))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.pending.count == 1 }
+        let pending = try #require(session.pending.first)
+        session.receive(ranged(11, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(session.pending.isEmpty)
+        #expect(session.state.operation(pending.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        session.decide(pending, allow: true) // A stale UI callback cannot dispatch it.
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+        #expect(!events.contains { $0.0 == "voice_operation" && $0.1["state"] as? String == "owner_denied" })
+        #expect(events.contains { $0.0 == "voice_operation" && $0.1["state_reason"] as? String == "withdrawn" })
+    }
+
+    @Test func aLateRewriteCannotUndoOrRetryAnAlreadyDispatchedAction() async throws {
+        var clock = 0.0
+        let (session, model, _, wire) = try setup(standing: true, speakReplies: false, now: { clock })
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        await wire.holdResult()
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#)
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(12, "Set the synthetic lamp on."))
+        clock = 1; session.heardQuiet(for: 1)
+        for _ in 0..<300 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let operation = try #require(session.state.operations.first)
+        #expect(operation.state == .dispatched)
+        session.receive(ranged(12, "Do not set the synthetic lamp on.", final: true, revision: 2))
+        #expect(session.state.operation(operation.id)?.state == .dispatched)
+        #expect(session.failure?.contains("not undone") == true)
+        // Release before another pause: the intentionally broken baseline must not
+        // strand a second mock continuation when it wrongly dispatches again.
+        await wire.releaseResult()
+        try await wait { session.state.operation(operation.id)?.state == .succeeded(detail: "Synthetic lamp acknowledged.") }
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(session.state.turns.filter { $0.status == .committed }.count == 1)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test(arguments: ["Yes.", "No.", "Why?"])
+    func shortRepliesWithNewAudioRemainNewTurns(_ reply: String) async throws {
+        var clock = 0.0
+        let (session, model, _, _) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        await model.configure(output: "Should I explain the example?")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(13, "Explain the synthetic example.", final: true))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "Should I explain the example?" }
+        session.receive(ranged(13, reply, end: 3000, final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        for _ in 0..<300 { if await model.inputs.count == 2 { break }; await Task.yield() }
+        #expect(await model.inputs.count == 2)
+        #expect(session.lastUser == reply)
+        #expect(session.failure == nil)
+    }
+
+    @Test func aShortStopInNewAudioStillStopsTheSession() async throws {
+        var clock = 0.0
+        let (session, model, _, _) = try setup(withTools: false, speakReplies: false, now: { clock })
+        defer { session.stop() }
+        var stopped = false
+        session.onStopRequested = { stopped = true }
+        await model.configure(output: "A synthetic answer.")
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(ranged(14, "Explain the synthetic example.", final: true))
+        clock = 1; session.heardQuiet(for: 1)
+        try await wait { session.lastReply == "A synthetic answer." }
+        session.receive(ranged(14, "Stop", end: 3000, final: true, revision: 2))
+        clock = 2; session.heardQuiet(for: 1)
+        #expect(stopped)
+        #expect(await model.inputs.count == 1)
+    }
+
     @Test func lateWordsCoalesceBeforeResendingTheWholeTurn() async throws {
         var clock = 0.0
         let (session, model, _, _) = try setup(withTools: false, now: { clock })
