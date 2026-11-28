@@ -20,6 +20,12 @@ not automatically submitted to a model or converted into a new action. Recording
 metadata identifies affected turns, ranges and the numbers of withdrawn and
 already dispatched operations, without changing owner grants.
 
+The speculative follow-up hint/filler pool is cleared conservatively. Forecasts
+share conversation history, so even a newer forecast may have used the revised
+phrase; the current pool has no per-hint provenance to exclude that dependency.
+This may discard a useful newer hint. It does not cancel an unrelated active
+answer or owner action, and it does not trigger a replacement model request.
+
 An extended audio range, a new segment ID, unknown/zero-length timestamps or an
 association that has aged out of the bounded history does not establish that a
 callback is a replay. Existing handling of new utterances, short answers and Stop
