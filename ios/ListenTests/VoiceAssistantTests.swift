@@ -1234,6 +1234,29 @@ private actor WorkWireDouble {
         try await wait { made().contains { voice in voice.spoken.contains { $0.0.contains("synthetische") } } }
     }
 
+    @Test func ownerGatedTextOnlyResultKeepsOneOperationAndTurnAcrossTheApprovalBoundary() async throws {
+        let (session, _, speaker, wire) = try setup(speakReplies: false)
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on after approval.")
+        try await wait { !session.pending.isEmpty }
+        let pending = try #require(session.pending.first)
+        let turn = try #require(events.first { $0.0 == "voice_user" }?.1["turn"] as? String)
+        #expect(await wire.calls == 0)
+        #expect(!events.contains { $0.0 == "voice_operation" && $0.1["state_kind"] as? String == "dispatched" })
+        await Task.yield()
+        #expect(await wire.calls == 0, "an explicit owner gate, not elapsed wall time, releases the operation")
+        session.decide(pending, allow: true)
+        try await wait { events.contains { $0.0 == "voice_operation" && $0.1["state_kind"] as? String == "succeeded" } }
+        let operation = events.filter { $0.0 == "voice_operation" && $0.1["operation_id"] as? String == pending.id.rawValue }.map(\.1)
+        #expect(operation.compactMap { $0["state_kind"] as? String } == ["awaiting_confirmation", "owner_approved", "dispatched", "succeeded"])
+        #expect(operation.allSatisfy { $0["turn_id"] as? String == turn && $0["response_id"] as? String == pending.proposedBy?.rawValue })
+        #expect(await wire.calls == 1)
+        #expect(speaker.spoken.isEmpty && !events.contains { $0.0 == "voice_playback" }, "text-only observations must not invent scheduled or heard audio")
+    }
+
     @Test func finalReplyAndSoftwarePlaybackHaveTheCommittedTurnIdentity() async throws {
         let (session, model, speaker, _) = try setup()
         defer { session.stop() }
@@ -1300,7 +1323,7 @@ private actor WorkWireDouble {
         }
         Issue.record("Timed out waiting for a synthetic assistant event")
     }
-    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
+    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
         let wire = MCPWireDouble(), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
         let store = MCPStore(file: storeFile ?? FileManager.default.temporaryDirectory.appending(path: "voice-tests-\(UUID())/mcp.json"),
             readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in },
@@ -1311,6 +1334,7 @@ private actor WorkWireDouble {
         var config = VoiceAssistantConfiguration(enabled: true, toolIDs: withTools ? ["home.light"] : [], limitModelRequests: limitModelRequests, maximumTurns: maximumTurns)
         config.adaptiveRouting = adaptive
         config.keepNotes = keepNotes
+        config.speakReplies = speakReplies
         config.webSearch = webSearch
         let system = ListenSystem.builtIns.first { $0.id == "voice-assistant" }!
         let session = VoiceAssistantSession(topic: topic, system: system, configuration: config, client: model, model: modelName, speaker: speaker, modelTimeout: timeout, reactionDelay: nil, budgetUSD: budget, context: context, now: now, openingReviewer: reviewer)
