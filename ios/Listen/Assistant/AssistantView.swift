@@ -12,8 +12,9 @@ struct AssistantView: View {
     /// The reply is on screen: it fades in with its voice and out again after it.
     @State private var replyShown = false
     @State private var revealClock = ReplyRevealClock()
-    @State private var showsVoiceSettings = false
+    @State private var modal = AssistantModalPresentation()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     /// A question is out and its answer cannot be heard yet: the thinking sound plays, unless
     /// the person is speaking again.
     private var waiting: Bool {
@@ -87,7 +88,6 @@ struct AssistantView: View {
                             .transition(.opacity)
                         }
                     }
-                    ForEach(assistant.pending, id: \.id) { request in permission(request) }
                     ForEach(assistant.localSequences) { sequence in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
@@ -135,23 +135,42 @@ struct AssistantView: View {
                 .accessibilityIdentifier("assistant.close")
             Spacer()
             microphoneButton
-            ListenSettingsButton(identifier: "assistant.settings") { showsVoiceSettings = true }
+            ListenSettingsButton(identifier: "assistant.settings") {
+                modal.showSettings(pending: assistant.pending, active: !ended)
+            }
             }
             .padding(.horizontal, 24).padding(.vertical, 8)
         }
-        .sheet(isPresented: $showsVoiceSettings) {
-            LiveVoiceSettings(configuration: assistant.configuration, language: assistant.language,
-                preview: assistant.preview, canSample: !assistant.paused,
-                canPreviewPulse: !assistant.speaking && !assistant.hearing,
-                choose: { try assistant.chooseVoice($0) }, sample: { assistant.playSample() },
-                models: assistant.configuredModels, tools: assistant.tools.map { $0.capability.rawValue }.sorted(),
-                missingTools: assistant.missing, technicalDetail: assistant.lastToolDetail)
+        .sheet(item: Binding(get: { modal.sheet }, set: { if $0 == nil { modal.dismiss() } }), onDismiss: {
+            modal.didDismiss(pending: assistant.pending, active: !ended)
+        }) { destination in
+            switch destination {
+            case .settings:
+                LiveVoiceSettings(configuration: assistant.configuration, language: assistant.language,
+                    preview: assistant.preview, canSample: !assistant.paused,
+                    canPreviewPulse: !assistant.speaking && !assistant.hearing,
+                    choose: { try assistant.chooseVoice($0) }, sample: { assistant.playSample() },
+                    models: assistant.configuredModels, tools: assistant.tools.map { $0.capability.rawValue }.sorted(),
+                    missingTools: assistant.missing, technicalDetail: assistant.lastToolDetail)
+                .onAppear { modal.didAppear(destination) }
+            case .approval(let request):
+                permission(request)
+                    .id(request.id)
+                    .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .interactiveDismissDisabled()
+                    .onAppear { modal.didAppear(destination) }
+            }
+        }
+        .onChange(of: assistant.pending, initial: true) { _, pending in
+            modal.reconcile(pending: pending, active: !ended)
         }
         .task(id: ReplyMoment(response: assistant.lastReplyID, text: assistant.lastReply, speaking: assistant.speaking, audible: assistant.audible, flowing: assistant.voiceFlowing, interrupted: assistant.replyWasInterrupted, speechCharacters: assistant.replySpeechCharacters, playbackEnded: assistant.replyPlaybackEnded)) {
             await fadeReply()
         }
         .thinkingCue(while: waiting)
         .onChange(of: ended) { _, ended in
+            modal.reconcile(pending: assistant.pending, active: !ended)
             // Ended by the cross, or by saying stop: back to where the conversation began.
             if ended, problem == nil { model.send(.done) }
         }
@@ -204,9 +223,15 @@ struct AssistantView: View {
 
     private func permission(_ request: ConversationOperationRequest) -> some View {
         let bound = assistant.tools.first { $0.capability == request.capability }
-        return AssistantPermissionCard(request: request, tool: bound?.descriptor, service: bound?.binding?.name,
+        return AssistantActionSheet(request: request, tool: bound?.descriptor, service: bound?.binding?.name,
             language: assistant.language,
-            allow: { remember in assistant.decide(request, allow: true, alwaysAllow: remember) }, deny: { assistant.decide(request, allow: false) })
+            allow: { remember in decide(request, allow: true, remember: remember) },
+            deny: { decide(request, allow: false) })
+    }
+
+    private func decide(_ request: ConversationOperationRequest, allow: Bool, remember: Bool = false) {
+        guard modal.beginDecision(request, pending: assistant.pending, active: !ended) else { return }
+        assistant.decide(request, allow: allow, alwaysAllow: remember)
     }
 
     /// Shows the reply while its voice plays, flowing in at the pace of speech, and fades it
@@ -253,102 +278,6 @@ struct AssistantView: View {
     /// Stops and saves; once stopped, the session leaves by itself (`onChange(of: ended)`).
     private func close() {
         if ended { model.send(.done) } else { model.stopAndSave() }
-    }
-}
-
-private struct AssistantPermissionCard: View {
-    let request: ConversationOperationRequest
-    let tool: MCPTool?
-    /// The owner's name for the connection that runs the tool.
-    let service: String?
-    let language: Language
-    let allow: (Bool) -> Void
-    let deny: () -> Void
-    @State private var expanded = false
-    @State private var alwaysAllow = false
-
-    private var german: Bool { language == .de }
-    private var title: String { ActionConfirmationPresentation.heading(for: tool, language: language) }
-    private var target: String { ActionConfirmationPresentation.service(service, language: language) }
-    private var fields: [ActionConfirmationPresentation.Field] {
-        ActionConfirmationPresentation.fields(request.arguments, tool: tool, language: language)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "checkmark.shield")
-                    .font(.system(size: 21, weight: .medium))
-                    .frame(width: 48, height: 48)
-                    .background(.primary.opacity(0.06), in: .rect(cornerRadius: 15))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(german ? "BESTÄTIGUNG" : "CONFIRMATION")
-                        .font(.system(size: 10, weight: .semibold)).tracking(1.5).foregroundStyle(.secondary)
-                    Text(verbatim: title).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                    Text(target).font(.subheadline).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(fields) { field in
-                    LabeledContent {
-                        Text(verbatim: field.value).multilineTextAlignment(.trailing)
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    } label: {
-                        Text(verbatim: field.label).foregroundStyle(.secondary)
-                    }
-                    .font(.subheadline)
-                }
-                if fields.isEmpty {
-                    Text(german ? "Ohne Angaben" : "No arguments").font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            Text(german ? "Zum Ändern abbrechen und die Anfrage neu formulieren." : "Cancel to change the request.")
-                .font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup(isExpanded: $expanded) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(request.capability.rawValue).fontWeight(.medium)
-                    Text(String(decoding: (try? JSONEncoder().encode(request.arguments.mapValues(\.harness))) ?? Data(), as: UTF8.self))
-                }
-                .font(.caption.monospaced()).textSelection(.enabled).padding(.top, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } label: {
-                Text(german ? "Details zur Aktion" : "Action details")
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(german ? "Für dieses Werkzeug immer erlauben" : "Always allow this tool", isOn: $alwaysAllow)
-                    .font(.subheadline).toggleStyle(.switch)
-                    .accessibilityIdentifier("assistant.action.alwaysAllow")
-                if alwaysAllow {
-                    Text(german
-                         ? "Gilt für alle Ziele von \(request.capability.rawValue) auf diesem Gerät. Änderbar unter Einstellungen → Connections."
-                         : "Applies to every target of \(request.capability.rawValue) on this device. Change it in Settings → Connections.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Divider().opacity(0.5)
-            HStack(spacing: 12) {
-                Button(role: .cancel, action: deny) {
-                    Text(german ? "Abbrechen" : "Cancel").frame(maxWidth: .infinity, minHeight: 28)
-                }
-                .buttonStyle(.bordered).accessibilityIdentifier("assistant.action.deny")
-                .accessibilityHint(german ? "Führt die Aktion nicht aus. Du kannst die Anfrage anschließend ändern."
-                                         : "Does not run the action. You can then change the request.")
-                Button { allow(alwaysAllow) } label: {
-                    Text(german ? "Bestätigen" : "Confirm")
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                }
-                .listenPrimaryAction().accessibilityIdentifier("assistant.action.allow")
-            }
-            .controlSize(.large).buttonBorderShape(.capsule)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: .rect(cornerRadius: 24))
-        .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(.primary.opacity(0.08), lineWidth: 1) }
-        .accessibilityIdentifier("assistant.action.card")
     }
 }
 
