@@ -40,7 +40,7 @@ import XCTest
                 XCTAssertGreaterThanOrEqual(control.frame.minY, bounds.minY)
                 XCTAssertLessThanOrEqual(control.frame.maxY, bounds.maxY)
             }
-            let attachment = XCTAttachment(screenshot: app.screenshot())
+            let attachment = XCTAttachment(screenshot: window.screenshot())
             attachment.name = largeText ? "card-header-narrow-accessibility-text" : "card-header-narrow"
             attachment.lifetime = .keepAlways
             add(attachment)
