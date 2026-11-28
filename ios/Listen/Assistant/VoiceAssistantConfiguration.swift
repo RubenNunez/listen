@@ -26,6 +26,8 @@ struct VoiceAssistantConfiguration: Codable, Equatable, Sendable {
     /// The answering model may search the web itself, where its connection offers that
     /// (`webSearchModel`). Off for every system saved before this field existed.
     var webSearch = false
+    /// Separate owner opt-in: public image queries to Wikimedia Commons, never camera input.
+    var imageSearch = false
     /// Owner-selected fast model and the main model start together; JEV reviews
     /// the conversational opening before it may be spoken.
     var parallelOpening = false
@@ -317,7 +319,7 @@ enum VoiceParallelOpening {
 extension VoiceAssistantConfiguration {
     private enum CodingKeys: String, CodingKey {
         case enabled, model, toolIDs, speakReplies, recordAudio, keepNotes, limitModelRequests, maximumTurns, maximumToolCalls, prompt
-        case talkBackEngine, talkBackModel, talkBackVoice, answerSource, webSearch, parallelOpening, openingModel
+        case talkBackEngine, talkBackModel, talkBackVoice, answerSource, webSearch, imageSearch, parallelOpening, openingModel
         case adaptiveRouting, simpleModel, complexModel, prepareFollowups
     }
     init(from decoder: any Decoder) throws {
@@ -338,6 +340,7 @@ extension VoiceAssistantConfiguration {
         talkBackVoice = try values.decodeIfPresent(String.self, forKey: .talkBackVoice) ?? talkBackVoice
         answerSource = try values.decodeIfPresent(VoiceAnswerSource.self, forKey: .answerSource) ?? answerSource
         webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch) ?? webSearch
+        imageSearch = try values.decodeIfPresent(Bool.self, forKey: .imageSearch) ?? imageSearch
         parallelOpening = try values.decodeIfPresent(Bool.self, forKey: .parallelOpening) ?? parallelOpening
         openingModel = try values.decodeIfPresent(String.self, forKey: .openingModel) ?? openingModel
         adaptiveRouting = try values.decodeIfPresent(Bool.self, forKey: .adaptiveRouting) ?? adaptiveRouting

@@ -1,0 +1,145 @@
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import Listen
+
+@MainActor @Suite struct AssistantImageSearchTests {
+    private func fixture(_ name: String = "Synthetic landscape") -> WebImageResult {
+        .init(title: name, thumbnailURL: URL(string: "https://upload.wikimedia.org/wikipedia/commons/a/ab/test.png")!,
+              sourceURL: URL(string: "https://commons.wikimedia.org/?curid=123")!, author: "Synthetic artist", license: "CC0")
+    }
+    private func request(_ query: String) -> ConversationOperationRequest {
+        .init(id: .init(UUID().uuidString), capability: AssistantImageSearch.capability,
+              arguments: ["query": .string(query)])
+    }
+    private func wait(_ test: () -> Bool) async throws {
+        for _ in 0..<200 { if test() { return }; try await Task.sleep(for: .milliseconds(5)) }
+        Issue.record("Synthetic image search did not settle")
+    }
+
+    @Test func savedSystemsKeepImageSearchOffUntilOwnerEnablesIt() throws {
+        let saved = try JSONDecoder().decode(VoiceAssistantConfiguration.self, from: Data(#"{"enabled":true}"#.utf8))
+        #expect(!saved.imageSearch)
+        var enabled = saved; enabled.imageSearch = true
+        #expect(try JSONDecoder().decode(VoiceAssistantConfiguration.self, from: JSONEncoder().encode(enabled)).imageSearch)
+    }
+
+    @Test func nativeSearchHasNoMCPBindingAndReportsFoundRatherThanDisplayed() async throws {
+        let item = fixture()
+        let search = AssistantImageSearch(search: { _ in [item] })
+        let tool = search.tool(language: .de, mayPresent: { _ in true })
+        #expect(tool.binding == nil && tool.client == nil && tool.standing)
+        let native = try #require(tool.registered)
+        let result = await native.execute(request("Alpen"))
+        #expect(search.phase == .found && search.results == [item] && search.query == "Alpen")
+        guard case .completed(.succeeded(let detail)) = result else { Issue.record("Expected an observed search result"); return }
+        let report = try #require(SpokenReport.read(detail, failed: false, language: .de))
+        #expect(report.status == .info && report.text?.contains("1 Bildtreffer") == true)
+        #expect(detail.contains("not_observed") && !detail.contains("https://"))
+    }
+
+    @Test func emptySearchAndProviderFailureHaveDistinctStates() async throws {
+        let empty = AssistantImageSearch(search: { _ in [] })
+        let emptyTool = try #require(empty.tool(language: .de, mayPresent: { _ in true }).registered)
+        _ = await emptyTool.execute(request("Unknown fictional subject"))
+        #expect(empty.phase == .empty && empty.results.isEmpty)
+        let failed = AssistantImageSearch(search: { _ in throw URLError(.notConnectedToInternet) })
+        let failedTool = try #require(failed.tool(language: .de, mayPresent: { _ in true }).registered)
+        _ = await failedTool.execute(request("Alpen"))
+        #expect(failed.phase == .failed && failed.results.isEmpty)
+    }
+
+    @Test func staleOrInvalidRequestsCannotStartTheProvider() async throws {
+        let search = AssistantImageSearch(search: { _ in Issue.record("Unexpected external lookup"); return [] })
+        let stale = try #require(search.tool(language: .de, mayPresent: { _ in false }).registered)
+        _ = await stale.execute(request("Alpen"))
+        let active = try #require(search.tool(language: .de, mayPresent: { _ in true }).registered)
+        _ = await active.execute(request(String(repeating: "x", count: 201)))
+        _ = await active.execute(request(" \n "))
+        #expect(search.phase == .idle && search.query.isEmpty)
+    }
+
+    private actor Gate {
+        private var pending: [String: CheckedContinuation<[WebImageResult], Never>] = [:]
+        func find(_ query: String) async -> [WebImageResult] {
+            await withCheckedContinuation { pending[query] = $0 }
+        }
+        func release(_ query: String, results: [WebImageResult]) { pending.removeValue(forKey: query)?.resume(returning: results) }
+        func has(_ query: String) -> Bool { pending[query] != nil }
+    }
+
+    @Test func anOldSearchCannotOverwriteANewerGalleryEvenIfCancellationIsIgnored() async throws {
+        let gate = Gate(), item = fixture()
+        let search = AssistantImageSearch(search: { await gate.find($0) })
+        let native = try #require(search.tool(language: .de, mayPresent: { _ in true }).registered)
+        let first = Task { await native.execute(request("first")) }
+        for _ in 0..<200 { if await gate.has("first") { break }; await Task.yield() }
+        try #require(await gate.has("first"))
+        search.cancel()
+        let second = Task { await native.execute(request("second")) }
+        for _ in 0..<200 { if await gate.has("second") { break }; await Task.yield() }
+        try #require(await gate.has("second"))
+        await gate.release("first", results: [item]); _ = await first.value
+        #expect(search.phase == .loading && search.query == "second" && search.results.isEmpty)
+        await gate.release("second", results: [item]); _ = await second.value
+        #expect(search.phase == .found && search.query == "second" && search.results == [item])
+        search.clear(); #expect(search.phase == .idle && search.results.isEmpty)
+    }
+
+    private actor Model: ModelClient {
+        var inputs: [String] = []
+        private func remember(_ input: String) { inputs.append(input) }
+        nonisolated func stream(model: String, system: String, user: String, maxTokens: Int) -> AsyncThrowingStream<ModelChunk, Error> {
+            .init { continuation in
+                let task = Task {
+                    await self.remember(user)
+                    continuation.yield(.text(#"{"speech":"","calls":[{"tool":"listen.web_images","arguments":{"query":"Alpen"}}]}"#))
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        }
+    }
+    private final class Silent: AssistantSpeechOutput {
+        var began: ((ConversationResponseID) -> Void)?
+        var finished: ((ConversationResponseID) -> Void)?
+        var cancelled: ((ConversationResponseID) -> Void)?
+        func speak(_ text: String, response: ConversationResponseID, language: Language) { Issue.record("Unexpected audio output") }
+        func stop() {}
+    }
+
+    @Test func enabledVoiceSessionExecutesOnlyTheNativeImageLookup() async throws {
+        let root = URL.temporaryDirectory.appending(path: "image-session-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MCPStore(file: root.appending(path: "mcp.json"), readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in })
+        let model = Model(), silent = Silent(), item = fixture()
+        var configuration = VoiceAssistantConfiguration(enabled: true)
+        configuration.imageSearch = true; configuration.keepNotes = false; configuration.speakReplies = false
+        let session = VoiceAssistantSession(topic: Topic(name: "Synthetic images"),
+            system: try #require(ListenSystem.builtIns.first { $0.id == "voice-assistant" }),
+            configuration: configuration, client: model, model: "synthetic", speaker: silent,
+            toolStore: store, makeSpeaker: { _ in silent }, releaseOtherVoices: { _ in }, imageSearch: { _ in [item] })
+        defer { session.stop() }
+        session.start(store: store); try await wait { session.ready }
+        #expect(session.tools.count == 1 && session.tools.first?.binding == nil)
+        session.submit("Zeig mir Bilder von den Alpen.")
+        try await wait { session.images.phase == .found && session.state.operations.first?.state.isFinal == true }
+        #expect(session.images.results == [item] && session.pending.isEmpty)
+        #expect(await model.inputs.count == 1)
+        #expect(session.state.operations.count == 1 && session.state.operations.first?.request.capability == AssistantImageSearch.capability)
+    }
+
+    @Test func imageDecodingRejectsJunkAndDownsamplesRealRasterBytes() throws {
+        #expect(WebImageDecoding.thumbnail(Data("not an image".utf8)) == nil)
+        #expect(WebImageDecoding.thumbnail(Data(count: 2 * 1024 * 1024 + 1)) == nil)
+        let context = try #require(CGContext(data: nil, width: 2000, height: 1000, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.7, alpha: 1)); context.fill(CGRect(x: 0, y: 0, width: 2000, height: 1000))
+        let image = try #require(context.makeImage()), bytes = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil); try #require(CGImageDestinationFinalize(destination))
+        let decoded = try #require(WebImageDecoding.thumbnail(bytes as Data))
+        #expect(decoded.width == 1280 && decoded.height == 640)
+    }
+}
