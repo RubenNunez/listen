@@ -31,7 +31,9 @@ import Testing
                 through = nil
             }
         }
-        try #require(!result.isEmpty && result.count <= 64)
+        // A recording with no mute events is also useful as an independent holdout.
+        // An unmatched mute boundary is incomplete metadata and remains an error.
+        try #require(through == nil && result.count <= 64)
         return result
     }
 
@@ -45,6 +47,7 @@ import Testing
         let plan = try spans(in: metadata, sampleCount: 96_000)
         #expect(plan.count == 2 && plan[0].start == 16_000 && plan[0].end == 48_000)
         #expect(plan[1].start == 64_000 && plan[1].end == 80_000)
+        #expect(try spans(in: Data("{\"kind\":\"session\"}".utf8), sampleCount: 96_000).isEmpty)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LISTEN_ASR_RECORDED_MUTE_PROBE"] == "1"), .timeLimit(.minutes(5)))
@@ -173,7 +176,9 @@ import Testing
             cursor = index < plan.count ? plan[index].end : end
         }
         #expect(!events.isEmpty && rows.count == plan.count + 1)
-        #expect(rows.contains { $0["handed_off"] as? Bool == true && ($0["local_sink_received"] as? Int ?? 0) > 0 })
+        let totalReceived = await sink.inputs.count
+        #expect(rows.contains { $0["handed_off"] as? Bool == true && ($0["local_sink_received"] as? Int ?? 0) > 0 }
+            || (plan.isEmpty && totalReceived > 0))
     }
 }
 
