@@ -276,7 +276,7 @@ struct VoiceAssistantConfiguration: Codable, Equatable, Sendable {
         guard model.count <= 200, !model.contains("://"), model.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
               openingModel.count <= 200, !openingModel.contains("://"), openingModel.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
               [simpleModel, complexModel].allSatisfy({ $0.count <= 200 && !$0.contains("://") && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }),
-              toolIDs.count <= 16, Set(toolIDs).count == toolIDs.count,
+              toolIDs.count <= 32, Set(toolIDs).count == toolIDs.count,
               toolIDs.allSatisfy({ $0.wholeMatch(of: /[A-Za-z0-9_.-]{1,100}/) != nil }),
               prompt.count <= 32_000, (1...200).contains(maximumTurns), (1...256).contains(maximumToolCalls),
               // A voice belongs to its model: the same name under another model is another voice.
