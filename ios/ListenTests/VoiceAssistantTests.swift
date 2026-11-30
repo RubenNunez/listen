@@ -2773,13 +2773,17 @@ private actor WorkWireDouble {
             session.submit("Turn on the synthetic lamp.")
             try await wait { session.pending.count == 1 && !session.thinking }
             let action = try #require(session.pending.first)
+            // The receipt belongs to an already dispatched action. An uncertain
+            // follow-up must retire an unconfirmed selection, not this real work.
+            await wire.holdResult()
+            session.decide(action, allow: true)
+            try await wait { session.state.operation(action.id)?.state.wasDispatched == true && session.pending.isEmpty }
             if routedWithoutTools { await router.configure(tier: "luna", usesTools: false, usesWeb: false) }
             await model.configure(output: routedWithoutTools ? "The action is still unconfirmed." : #"{"speech":"The action is still unconfirmed.","calls":[]}"#, suspended: true)
             session.submit("Has that action finished?")
             for _ in 0..<200 { if await model.waitingForCompletion { break }; await Task.yield() }
-            session.decide(action, allow: true)
-            try await wait { session.state.operation(action.id)?.state.wasDispatched == true && session.pending.isEmpty }
             for _ in 0..<200 { if await wire.calls == 1 { break }; await Task.yield() }
+            await wire.releaseResult()
             try await wait { session.state.operation(action.id)?.state.isFinal == true }
             await model.configure(output: routedWithoutTools ? "The observed action has finished." : #"{"speech":"The observed action has finished.","calls":[]}"#)
             await model.finish()
