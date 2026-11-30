@@ -1385,7 +1385,7 @@ private actor WorkWireDouble {
         session.submit("Set the synthetic lamp on.")
         for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
         let original = try #require(session.state.responses.first?.id)
-        session.submit("Use the other target instead.")
+        session.submit("Use the other target.")
         for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
         try #require(session.resolvingFollowup)
         await model.finish()
@@ -1413,6 +1413,29 @@ private actor WorkWireDouble {
         #expect(await reviewer.calls == 0)
         session.submit("Stop")
         #expect(!session.active)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func urgencyCannotEraseAnUnresolvedChangedConstraint() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("keep", held: true)
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: "A held synthetic decision.", suspended: true)
+        try await wait { session.ready }
+        session.submit("Prepare the first synthetic target.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let original = try #require(session.state.responses.first?.id)
+        session.submit("Use the second synthetic target.")
+        for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        session.submit("Hurry, please.")
+        for _ in 0..<200 { if await reviewer.calls == 2 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        await reviewer.finish()
+        try await wait { !session.resolvingFollowup }
+        #expect(session.state.response(original)?.status == .interrupted)
+        for _ in 0..<200 { if await model.inputs.count == 2 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let input = try #require(await model.inputs.last)
+        #expect(input.contains("Use the second synthetic target."))
+        #expect(input.contains("Hurry, please."))
         #expect(await wire.calls == 0)
     }
 
