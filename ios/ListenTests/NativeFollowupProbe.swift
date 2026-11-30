@@ -8,13 +8,10 @@ import Testing
     @Test(.enabled(if: ProcessInfo.processInfo.environment["LISTEN_FOLLOWUP_PROBE"] == "1"), .timeLimit(.minutes(2)))
     func reviewUrgencyAndChangedConstraintsWithoutActions() async throws {
         try #require(AudioCapture.physicalInputDisabled && TalkBack.muted)
-        var topic = Topic(name: "Synthetic follow-up review"); topic.language = .de
-        var system = try #require(ListenSystem.builtIns.first { $0.id == "voice-assistant" })
-        var configuration = system.configuration ?? SystemConfig()
-        var voice = configuration.conversation ?? VoiceAssistantConfiguration(enabled: true)
-        voice.adaptiveRouting = true
-        configuration.conversation = voice; system.configuration = configuration
-        let reviewer = try #require(SessionModel.plan(for: topic, listenSystem: system).settings.decisionClient)
+        // The isolated diagnostic bundle has its own preferences. Use the configured
+        // credential through the native adapter without changing the owner's settings.
+        let key = try #require(Keychain.get(Connector.jev.rawValue))
+        let reviewer = JevClient(key: key)
         let cases: [(String, [String], VoiceFollowup.Relation)] = [
             ("Bitte beeil dich.", [], .keep),
             ("Gib Gas, gib Gummi.", [], .keep),

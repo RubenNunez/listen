@@ -44,6 +44,7 @@ final class VoiceAssistantSession {
     /// New speech is being related to existing work. Old proposals/grants wait until
     /// the complete follow-up has been classified; this never authorizes an action.
     private(set) var resolvingFollowup = false
+    var canConfirmActions: Bool { !resolvingFollowup && unsubmittedInput == nil }
     @ObservationIgnored private var followupTask: Task<Void, Never>?
     @ObservationIgnored private var followupEpoch = 0
     @ObservationIgnored private var followupTurns: [ConversationTurn] = []
@@ -820,6 +821,7 @@ final class VoiceAssistantSession {
     /// Text input uses the same path and remains useful when acoustic recognition is unavailable.
     func submit(_ text: String) {
         guard active, ready, !paused, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if microphoneMuted { dismissUnsubmittedInput() }
         lastUser = String(text.prefix(8000))
         if requestsStop(lastUser) { requestStop(); return }
         send(.utteranceCommitted(turn: .init(UUID().uuidString), text: lastUser, speaker: .unknown))
@@ -889,6 +891,7 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var microphoneSealAtTurn: ConversationTurnID?
 
     func dismissUnsubmittedInput() {
+        if unsubmittedInput != nil { cancelWorkForUnsubmittedInput() }
         unsubmittedInput = nil
         if microphoneMuted {
             microphoneSealID = nil
@@ -899,6 +902,7 @@ final class VoiceAssistantSession {
     @discardableResult
     func setMicrophoneMuted(_ muted: Bool) -> UUID? {
         guard microphoneMuted != muted else { return nil }
+        if !muted, unsubmittedInput != nil { cancelWorkForUnsubmittedInput() }
         microphoneSealID = nil
         microphoneSealAtTurn = nil
         microphoneMuted = muted
@@ -935,6 +939,7 @@ final class VoiceAssistantSession {
         guard microphoneMuted, active, ready, !paused,
               microphoneSealAtTurn == state.turns.last(where: { $0.status == .committed })?.id,
               let finalized = result.completing(turn.map(\.source), borrowedPrefix: turnPrefix != nil) else {
+            cancelWorkForUnsubmittedInput()
             record?("voice_turn_boundary", ["reason": "microphone_muted", "state": "input_not_submitted",
                 "outcome": result.outcome.rawValue])
             return false
@@ -951,6 +956,15 @@ final class VoiceAssistantSession {
             "sentences": turn.count, "captured_through_ms": result.throughMs])
         endTurn()
         return true
+    }
+
+    /// An unfinished correction cannot release an older proposal merely because the
+    /// owner unmutes or the finalizer times out. Already dispatched results remain real.
+    private func cancelWorkForUnsubmittedInput() {
+        let work = Set(state.responses.filter(\.isLive).map(\.id))
+            .union(state.operations.filter { !$0.state.isFinal }.compactMap { $0.request.proposedBy })
+        withdrawSuperseded(work)
+        interrupt(preservingScheduledWork: true)
     }
 
     func setPaused(_ paused: Bool) {
@@ -981,7 +995,7 @@ final class VoiceAssistantSession {
     }
 
     func decide(_ request: ConversationOperationRequest, allow: Bool, alwaysAllow: Bool = false) {
-        guard active, (!allow || !resolvingFollowup), pending.contains(where: { $0 == request }), let gateway else { return }
+        guard active, (!allow || canConfirmActions), pending.contains(where: { $0 == request }), let gateway else { return }
         if !allow { discardFollowup() }
         permissionFailure = nil
         if allow && alwaysAllow {
@@ -1186,7 +1200,7 @@ final class VoiceAssistantSession {
                         withdrawSuperseded([proposer])
                     }
                 }
-                if relation == .supersede { withdrawSuperseded(work) }
+                if relation == .supersede || turns.count > 1 { withdrawSuperseded(work) }
                 var combined = turn
                 combined.text = turns.map(\.text).joined(separator: "\n")
                 generateRequest(combined, relatedTurns: turns.dropLast().map(\.id))

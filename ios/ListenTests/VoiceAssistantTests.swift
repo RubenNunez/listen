@@ -1483,6 +1483,66 @@ private actor WorkWireDouble {
         #expect(await wire.calls == 0)
     }
 
+    @Test func anUnresolvedBatchWithdrawsTheOlderPendingSelection() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("keep", held: true)
+        let (session, _, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Prepare the first synthetic target.")
+        try await wait { session.pending.count == 1 }
+        let original = try #require(session.pending.first)
+        session.submit("Use the second synthetic target.")
+        for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        session.submit("Hurry, please.")
+        for _ in 0..<200 { if await reviewer.calls == 2 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        await reviewer.finish()
+        try await wait { !session.resolvingFollowup }
+        #expect(!session.pending.contains { $0.id == original.id })
+        #expect(session.state.operation(original.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func failedMuteFinalizationCannotReleaseAnOlderPendingAction() async throws {
+        let (session, _, _, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Prepare the first synthetic target.")
+        try await wait { session.pending.count == 1 }
+        let old = try #require(session.pending.first)
+        session.heardQuiet(for: 0)
+        session.receive(.init(segmentID: 5, isFinal: false, revision: 1, voice: nil, speaker: .unknown,
+            text: "Do not use that target until", startMs: 1000, endMs: 3000))
+        let boundary = try #require(session.setMicrophoneMuted(true))
+        #expect(!session.canConfirmActions)
+        session.decide(old, allow: true)
+        #expect(await wire.calls == 0)
+        let submitted = session.completeMicrophoneMute(.init(outcome: .timedOut), boundary: boundary)
+        #expect(!submitted && session.pending.isEmpty)
+        #expect(session.state.operation(old.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        session.setMicrophoneMuted(false)
+        #expect(session.unsubmittedInput != nil)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func typedInputWhileMutedReplacesTheFrozenDraftWithoutBlockingDuplex() async throws {
+        let (session, model, _, wire) = try setup(withTools: false, speakReplies: false)
+        defer { session.stop() }
+        await model.configure(output: "A fresh typed reply.")
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.heardQuiet(for: 0)
+        session.receive(.init(segmentID: 7, isFinal: false, revision: 1, voice: nil, speaker: .unknown,
+            text: "An unfinished spoken request", startMs: 1000, endMs: 2000))
+        let boundary = try #require(session.setMicrophoneMuted(true))
+        session.submit("A complete fresh typed request.")
+        try await wait { !session.thinking }
+        #expect(session.lastReply == "A fresh typed reply.")
+        #expect(session.unsubmittedInput == nil)
+        let stale = session.completeMicrophoneMute(.init(outcome: .finalized, throughMs: 2000), boundary: boundary)
+        #expect(!stale && session.lastReply == "A fresh typed reply.")
+        #expect(await wire.calls == 0)
+    }
+
     private func wait(_ condition: @MainActor () -> Bool) async throws {
         for _ in 0..<300 {
             if condition() { return }
