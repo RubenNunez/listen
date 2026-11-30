@@ -1099,6 +1099,32 @@ private actor WorkWireDouble {
         #expect(await answer.inputs.count == before + 1, "the route cannot steal the sole reserved answer slot")
     }
 
+    @Test(arguments: [
+        #"{"answers":{"complexity":{"type":"choice","choice":"sol","confidence":0.4,"probabilities":{"luna":0.3,"sol":0.6,"astra":0.1}}}}"#,
+        "{malformed"
+    ])
+    func completedRoutingResponsesRecordPolicyFallbackWithoutChangingTheAnswerModel(_ raw: String) async throws {
+        let reviewer = VoiceModelDouble()
+        await reviewer.configure(output: raw)
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer, speakReplies: false)
+        defer { session.stop() }
+        await model.configure(output: #"{"speech":"A synthetic answer.","calls":[]}"#)
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        try await wait { session.ready }
+        session.submit("Explain the synthetic example.")
+        try await wait { session.lastReply == "A synthetic answer." && !session.thinking }
+        let route = try #require(events.last { $0.0 == "voice_route" }?.1)
+        #expect(route["state"] as? String == "fallback")
+        #expect(route["state_reason"] as? String == (raw == "{malformed" ? "invalid_response" : "low_confidence"))
+        #expect(route["fallback_model"] as? String == "synthetic")
+        #expect(await model.models == ["synthetic"])
+        #expect(await reviewer.inputs.count == 1)
+        #expect(session.modelRequests == 2 && session.pending.isEmpty)
+        #expect(await wire.calls == 0)
+        #expect(events.contains { $0.0 == "usage" && $0.1["agent"] as? String == "voice-route" && $0.1["outcome"] as? String == "completed" })
+    }
+
     @Test func routingRejectsUncertainChoicesAndPreparationCannotContainActions() throws {
         let uncertain = #"{"answers":{"complexity":{"type":"choice","choice":"astra","confidence":0.5,"probabilities":{"luna":0.2,"sol":0.3,"astra":0.5}}}}"#
         #expect(throws: (any Error).self) { try VoiceTaskPlan.read(uncertain, hintCount: 0, fillerCount: 0) }

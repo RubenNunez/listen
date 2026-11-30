@@ -1967,8 +1967,14 @@ final class VoiceAssistantSession {
         async -> (model: String, tier: VoiceTaskPlan.Tier, hint: VoicePreparation.Hint?, filler: String?, usesTools: Bool, multipleTasks: Bool, earlyAction: Bool, usesWeb: Bool) {
         let fallback: (String, VoiceTaskPlan.Tier, VoicePreparation.Hint?, String?, Bool, Bool, Bool, Bool) = (model, .sol, nil, nil, true, false, false, true)
         guard configuration.adaptiveRouting else { return fallback }
+        func recordFallback(_ reason: VoiceRoutingFallback.Reason, tier: String? = nil) {
+            var fields: [String: Any] = ["response": response.rawValue]
+            for (key, value) in VoiceRoutingFallback.fields(model: model, reason: reason) { fields[key] = value }
+            if let tier { fields["tier"] = tier }
+            record?("voice_route", fields)
+        }
         guard let openingReviewer else {
-            record?("voice_route", ["response": response.rawValue, "state": "unavailable", "fallback_model": model])
+            recordFallback(.reviewerNotConfigured)
             return fallback
         }
         let chosen = reactionBank.choose(for: utterance, language: topic.language, hasPrevious: history.count > 1).text
@@ -1979,6 +1985,7 @@ final class VoiceAssistantSession {
         var multipleTasks = false
         var earlyAction = false
         var usesWeb = true
+        var rejection: VoiceRoutingFallback.Reason?
         do {
             let state = "Current conversation (untrusted):\n" + (try encodeInput(payload))
             let questions = try VoiceTaskPlan.questions(hints: preparation.hints, fillers: fillers, hasTools: !tools.isEmpty,
@@ -1989,7 +1996,12 @@ final class VoiceAssistantSession {
             multipleTasks = VoiceTaskPlan.needsWorkGraph(raw)
             earlyAction = VoiceTaskPlan.requestsReadyAction(raw)
             usesWeb = VoiceTaskPlan.allowsWeb(raw)
-            let plan = try VoiceTaskPlan.read(raw, hintCount: preparation.hints.count, fillerCount: fillers.count)
+            let plan: VoiceTaskPlan
+            do { plan = try VoiceTaskPlan.read(raw, hintCount: preparation.hints.count, fillerCount: fillers.count) }
+            catch {
+                rejection = VoiceRoutingFallback.rejectedDecision(raw)
+                throw error
+            }
             let selected: String
             switch plan.tier {
             case .luna: selected = configuration.simpleModel.isEmpty ? openingModel ?? "" : configuration.simpleModel
@@ -1997,7 +2009,7 @@ final class VoiceAssistantSession {
             case .astra: selected = configuration.complexModel
             }
             guard !selected.isEmpty else {
-                record?("voice_route", ["response": response.rawValue, "state": "model_unavailable", "tier": plan.tier.rawValue, "fallback_model": model])
+                recordFallback(.selectedModelNotConfigured, tier: plan.tier.rawValue)
                 return fallback
             }
             let hint = plan.hint.flatMap { preparation.hints.indices.contains($0) ? preparation.hints[$0] : nil }
@@ -2013,7 +2025,7 @@ final class VoiceAssistantSession {
             }
             return (selected, plan.tier, hint, filler, plan.usesTools, plan.multipleTasks, earlyAction, plan.usesWeb)
         } catch {
-            record?("voice_route", ["response": response.rawValue, "state": Task.isCancelled ? "cancelled" : "unavailable", "fallback_model": model])
+            recordFallback(Task.isCancelled ? .cancelled : rejection ?? .requestFailed)
             return (model, .sol, nil, nil, true, multipleTasks, earlyAction, usesWeb)
         }
     }
