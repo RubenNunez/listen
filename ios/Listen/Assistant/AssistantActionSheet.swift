@@ -7,6 +7,7 @@ struct AssistantActionSheet: View {
     /// The owner's name for the connection that runs the tool.
     let service: String?
     let language: Language
+    var canConfirm = true
     let allow: (Bool) -> Void
     let deny: () -> Void
     @State private var expanded = false
@@ -112,6 +113,7 @@ struct AssistantActionSheet: View {
                 Text(german ? "Bestätigen" : "Confirm").frame(maxWidth: .infinity, minHeight: 28)
             }
             .listenPrimaryAction().accessibilityIdentifier("assistant.action.allow")
+            .disabled(!canConfirm)
         }
         .controlSize(.large).buttonBorderShape(.capsule)
         .disabled(deciding)

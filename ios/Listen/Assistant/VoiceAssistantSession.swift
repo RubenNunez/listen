@@ -41,6 +41,16 @@ final class VoiceAssistantSession {
     private(set) var paused = false
     private(set) var microphoneMuted = false
     private(set) var thinking = false
+    /// New speech is being related to existing work. Old proposals/grants wait until
+    /// the complete follow-up has been classified; this never authorizes an action.
+    private(set) var resolvingFollowup = false
+    @ObservationIgnored private var followupTask: Task<Void, Never>?
+    @ObservationIgnored private var followupEpoch = 0
+    @ObservationIgnored private var followupTurns: [ConversationTurn] = []
+    @ObservationIgnored private var followupWork: Set<ConversationResponseID> = []
+    @ObservationIgnored private var heldFollowupEvents: [ConversationEvent.Kind] = []
+    @ObservationIgnored private var keptFollowupParents: [ConversationTurnID: Set<ConversationResponseID>] = [:]
+    @ObservationIgnored private var supersededReports: Set<ConversationOperationID> = []
     private(set) var settling = false
     /// The reply's voice is playing: not only asked to speak, but audible.
     private(set) var audible = false
@@ -457,7 +467,7 @@ final class VoiceAssistantSession {
                     tools.append(images.tool(language: topic.language, mayPresent: { [weak self] request in
                         guard let self, self.active, !self.paused, let response = request.proposedBy,
                               let turn = self.state.response(response)?.inReplyTo else { return false }
-                        return self.state.turns.last(where: { $0.status == .committed })?.id == turn
+                            return self.state.turns.last(where: { $0.status == .committed && self.keptFollowupParents[$0.id] == nil })?.id == turn
                     }))
                 }
             }
@@ -751,7 +761,12 @@ final class VoiceAssistantSession {
     /// Withdraw only work not dispatched; actual tool observations retain their own lifecycle.
     private func recognitionChanged(_ segment: TranscriptSegment, turns: [String]) {
         let affected = Set(turns.map(ConversationTurnID.init))
-        let responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
+        var responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
+        for id in affected { responses.formUnion(keptFollowupParents[id] ?? []) }
+        if followupTurns.contains(where: { affected.contains($0.id) }) {
+            responses.formUnion(followupWork)
+            discardFollowup()
+        }
         let operations = state.operations.filter { $0.request.proposedBy.map(responses.contains) == true }
         for operation in operations where operation.request.capability == AssistantImageSearch.capability {
             images.invalidate(operation: operation.request.id)
@@ -801,13 +816,13 @@ final class VoiceAssistantSession {
     /// Text input uses the same path and remains useful when acoustic recognition is unavailable.
     func submit(_ text: String) {
         guard active, ready, !paused, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        interrupt(preservingPreparation: true, preservingScheduledWork: true)
         lastUser = String(text.prefix(8000))
         if requestsStop(lastUser) { requestStop(); return }
         send(.utteranceCommitted(turn: .init(UUID().uuidString), text: lastUser, speaker: .unknown))
     }
 
     func interrupt(preservingPreparation: Bool = false, preservingScheduledWork: Bool = false) {
+        discardFollowup()
         if !preservingScheduledWork { images.cancel() }
         preparationTask?.cancel(); preparationTask = nil
         preparationEpoch += 1
@@ -912,7 +927,8 @@ final class VoiceAssistantSession {
     }
 
     func decide(_ request: ConversationOperationRequest, allow: Bool, alwaysAllow: Bool = false) {
-        guard active, pending.contains(where: { $0 == request }), let gateway else { return }
+        guard active, (!allow || !resolvingFollowup), pending.contains(where: { $0 == request }), let gateway else { return }
+        if !allow { discardFollowup() }
         permissionFailure = nil
         if allow && alwaysAllow {
             guard let index = tools.firstIndex(where: { $0.capability == request.capability }) else { return }
@@ -936,6 +952,14 @@ final class VoiceAssistantSession {
     }
 
     private func send(_ kind: ConversationEvent.Kind) {
+        if resolvingFollowup {
+            switch kind {
+            case .operationProposed, .operationAuthorization(_, .granted):
+                heldFollowupEvents.append(kind)
+                return
+            default: break
+            }
+        }
         let effects = ConversationReducer.reduce(&state, .init(session: state.binding.session, kind: kind))
         for effect in effects {
             switch effect {
@@ -1001,6 +1025,7 @@ final class VoiceAssistantSession {
                     }
                 }
             case .reportOperation(let id, let result):
+                if supersededReports.remove(id) != nil { scheduledOperations.remove(id); continue }
                 if coalescedOperations.remove(id) != nil { scheduledOperations.remove(id); continue }
                 if result.wasDispatched { observedToolVersion += 1 }
                 let request = state.operation(id)?.request
@@ -1041,10 +1066,120 @@ final class VoiceAssistantSession {
         }
     }
 
+    private func relateFollowup(_ turn: ConversationTurn, work: Set<ConversationResponseID>, reviewer: any ModelClient) {
+        followupTask?.cancel()
+        followupEpoch += 1
+        let epoch = followupEpoch
+        followupTurns.append(turn)
+        followupWork = work
+        resolvingFollowup = true
+        thinking = true
+        let turns = followupTurns
+        let originals = state.responses.filter { work.contains($0.id) }.compactMap { response in
+            response.inReplyTo.flatMap { state.turn($0)?.text }
+        }
+        let previousProgress = history.compactMap { message -> String? in
+            guard let raw = message.object?["turn_id"]?.string,
+                  let parents = keptFollowupParents[.init(raw)], !parents.isDisjoint(with: work) else { return nil }
+            return message.object?["text"]?.string
+        }
+        let anchoredProgress = Array(previousProgress.prefix(2)) + Array(previousProgress.suffix(2))
+        let input: HarnessValue = .object([
+            "active_requests": .array(originals.prefix(8).map { .string(String($0.prefix(2000))) }),
+            "earlier_progress_followups": .array(anchoredProgress.map { .string(String($0.prefix(1000))) }),
+            "followups_in_order": .array(turns.map { .string($0.text) }),
+            "awaiting_confirmation": .bool(!pending.isEmpty), "dispatched_work": .bool(waitingForTools)])
+        record?("voice_followup", ["state": "reviewing", "turn": turn.id.rawValue, "held_responses": work.map(\.rawValue)])
+        followupTask = Task { [weak self] in
+            guard let self, let parent = work.sorted(by: { $0.rawValue < $1.rawValue }).first else { return }
+            var relation = VoiceFollowup.Relation.newOrUnclear
+            do {
+                let raw = try await auxiliaryText(model: "typesafe/\(JevClient.model)", client: reviewer,
+                    agent: "voice-followup", parent: parent, system: VoiceFollowup.instructions,
+                    input: try encodeInput(input), tokens: 0, timeout: .milliseconds(1200))
+                relation = VoiceFollowup.read(raw)
+            } catch { /* Unavailable or uncertain classification keeps the normal replacement path. */ }
+            guard !Task.isCancelled, active, !paused, followupEpoch == epoch else { return }
+            let held = heldFollowupEvents
+            let workRemains = !held.isEmpty || state.responses.contains { work.contains($0.id) && $0.status == .generating }
+                || state.operations.contains { !$0.state.isFinal && $0.request.proposedBy.map(work.contains) == true }
+            if !workRemains { relation = .newOrUnclear }
+            heldFollowupEvents = []
+            followupTask = nil
+            followupTurns = []
+            followupWork = []
+            resolvingFollowup = false
+            thinking = !generation.isEmpty
+            record?("voice_followup", ["state": relation.rawValue, "turn": turn.id.rawValue])
+            if relation == .keep {
+                for followup in turns { keptFollowupParents[followup.id] = work }
+                if keptFollowupParents.count > 64 {
+                    let recent = Set(state.turns.suffix(64).map(\.id))
+                    keptFollowupParents = keptFollowupParents.filter { recent.contains($0.key) }
+                }
+                history.append(.object(["role": .string("observed_followup_relation"),
+                    "text": .string("The follow-up only asks about the same unchanged work. Its original request remains active; no new permission or retry was granted.")]))
+                for event in held { send(event) }
+            } else {
+                // A grant held for a possibly changed request cannot escape through a late
+                // authorization callback. Dispatched work retains its real outcome.
+                for event in held {
+                    if case .operationAuthorization(let id, _) = event,
+                       let request = state.operation(id)?.request, let proposer = request.proposedBy {
+                        withdrawSuperseded([proposer])
+                    }
+                }
+                if relation == .supersede { withdrawSuperseded(work) }
+                generateRequest(turn)
+            }
+        }
+    }
+
+    private func withdrawSuperseded(_ work: Set<ConversationResponseID>) {
+        for operation in state.operations where !operation.state.wasDispatched && !operation.state.isFinal
+            && operation.request.proposedBy.map(work.contains) == true {
+            let id = operation.request.id
+            pending.removeAll { $0.id == id }
+            supersededReports.insert(id)
+            send(.operationWithdrawn(operation: id))
+            record?("voice_operation", ["id": id.rawValue, "state": "withdrawn", "reason": "superseded_followup"])
+        }
+    }
+
+    private func discardFollowup() {
+        followupEpoch += 1
+        followupTask?.cancel(); followupTask = nil
+        let held = heldFollowupEvents
+        heldFollowupEvents = []
+        followupTurns = []
+        followupWork = []
+        resolvingFollowup = false
+        thinking = !generation.isEmpty
+        for event in held {
+            if case .operationAuthorization(let id, _) = event,
+               let proposer = state.operation(id)?.request.proposedBy { withdrawSuperseded([proposer]) }
+        }
+    }
+
     private func request(_ turn: ConversationTurn, refreshingObservation: Bool = false) {
+        if !refreshingObservation {
+            record?("voice_user", ["text": turn.text, "turn": turn.id.rawValue, "state_kind": "committed"])
+            history.append(.object(["role": .string("user"), "text": .string(turn.text), "turn_id": .string(turn.id.rawValue)]))
+            let work = followupWork.union(state.responses.filter { $0.status == .generating }.map(\.id))
+                .union(state.operations.filter { !$0.state.isFinal }.compactMap { $0.request.proposedBy })
+            if configuration.adaptiveRouting, let reviewer = openingReviewer, !work.isEmpty,
+               VoiceFollowup.mayPreserve(turn.text), followupTurns.count < 8 {
+                relateFollowup(turn, work: work, reviewer: reviewer)
+                return
+            }
+            if !VoiceFollowup.mayPreserve(turn.text) { withdrawSuperseded(work) }
+        }
+        generateRequest(turn, refreshingObservation: refreshingObservation)
+    }
+
+    private func generateRequest(_ turn: ConversationTurn, refreshingObservation: Bool = false) {
         if !refreshingObservation { images.cancel() }
         lastToolDetail = nil
-        if !refreshingObservation { record?("voice_user", ["text": turn.text, "turn": turn.id.rawValue, "state_kind": "committed"]) }
         // Interrupt old generation, while already dispatched tools keep their own state.
         let preparation = prepared
         prepared = .init()
@@ -1066,7 +1201,6 @@ final class VoiceAssistantSession {
         failure = nil
         thinking = true
         send(.responseStarted(response: response, inReplyTo: turn.id))
-        if !refreshingObservation { history.append(.object(["role": .string("user"), "text": .string(turn.text)])) }
         let observationVersion = observedToolVersion
         let payload: HarnessValue = .object([
             "topic": .object(["name": .string(topic.name), "notes": .string(String(topic.notes.prefix(8000))), "language": .string(topic.language.rawValue)]),
@@ -1141,7 +1275,7 @@ final class VoiceAssistantSession {
                 guard !Task.isCancelled, active, state.response(response)?.status == .generating else { return }
                 generation[response]?.cancel()
                 generation[response] = nil
-                thinking = !generation.isEmpty
+                thinking = !generation.isEmpty || resolvingFollowup
                 failure = localized("The model did not finish in time. The request was cancelled.", "Das Modell hat nicht rechtzeitig geantwortet. Die Anfrage wurde abgebrochen.")
                 send(.interrupted(response: response))
             }
@@ -1149,7 +1283,7 @@ final class VoiceAssistantSession {
                 routingResponses.remove(response)
                 mainReservations.remove(response)
                 openingTasks.removeValue(forKey: response)?.cancel()
-                timeout.cancel(); generation[response] = nil; thinking = !generation.isEmpty
+                timeout.cancel(); generation[response] = nil; thinking = !generation.isEmpty || resolvingFollowup
                 searched.remove(response)
                 deepResponses.remove(response)
                 scheduledResponses.remove(response)
@@ -2066,7 +2200,7 @@ final class VoiceAssistantSession {
         // A ready answer must not cover a new question that is still being recognized.
         // The existing bounded response timeout and cancellation still apply.
         while active, state.response(response)?.status == .generating,
-              listensWhileSpeaking && (inputSpeaking || !turn.isEmpty) {
+              resolvingFollowup || (listensWhileSpeaking && (inputSpeaking || !turn.isEmpty)) {
             try await Task.sleep(for: .milliseconds(20))
         }
         try Task.checkCancellation()
@@ -2093,7 +2227,7 @@ final class VoiceAssistantSession {
         // Ending an acknowledgement can be caused by new partial user speech.
         // Re-check after that suspension before releasing the old answer.
         while active, state.response(response)?.status == .generating,
-              listensWhileSpeaking && (inputSpeaking || !turn.isEmpty) {
+              resolvingFollowup || (listensWhileSpeaking && (inputSpeaking || !turn.isEmpty)) {
             try await Task.sleep(for: .milliseconds(20))
         }
         try Task.checkCancellation()
@@ -2143,7 +2277,11 @@ final class VoiceAssistantSession {
         if let sources = responseSources[response], !sources.isEmpty {
             message["sources"] = .array(sources.prefix(5).map { .string($0.absoluteString) })
         }
-        history.append(.object(message))
+        if let original = state.response(response)?.inReplyTo,
+           let originIndex = history.lastIndex(where: { $0.object?["turn_id"]?.string == original.rawValue }),
+           let nextUser = history.indices.dropFirst(originIndex + 1).first(where: { history[$0].object?["role"]?.string == "user" }) {
+            history.insert(.object(message), at: nextUser)
+        } else { history.append(.object(message)) }
         record?("voice_reply", ["text": text, "response": response.rawValue, "complete": false])
     }
 
