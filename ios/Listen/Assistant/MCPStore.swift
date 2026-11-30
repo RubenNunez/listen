@@ -194,7 +194,10 @@ final class MCPStore {
                 let catalogue = try await client.listTools()
                 let guidance = await client.instructions()
                 for permission in selected {
-                    guard let tool = catalogue.first(where: { $0.name == permission.tool }), tool.fields != nil else { continue }
+                    guard let tool = catalogue.first(where: { $0.name == permission.tool }), let fields = tool.fields,
+                          Set(permission.effectiveRequiredArguments).isSubset(of: Set(fields.keys)) else { continue }
+                    // A removed/renamed owner-required field must not silently release
+                    // the server's broad default. Keep the binding unavailable instead.
                     result.append(.init(capability: .init(permission.id), descriptor: tool.requiring(permission.effectiveRequiredArguments),
                                         client: client, standing: permission.withoutConfirmation,
                                         binding: server, guidance: guidance))
