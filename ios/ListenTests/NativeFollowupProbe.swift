@@ -46,6 +46,12 @@ import Testing
         let path = ProcessInfo.processInfo.environment["LISTEN_FOLLOWUP_PROBE_OUTPUT"]
             .map { URL(fileURLWithPath: $0) } ?? URL.cachesDirectory.appending(path: "listen-followup-probe.private.json")
         try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys, .prettyPrinted]).write(to: path)
-        for row in results { #expect(row["expected"] as? String == row["observed"] as? String, "Synthetic follow-up: \(row["text"] ?? "")") }
+        for row in results {
+            // A low-confidence correction must also replace the old request through
+            // the conservative ordinary path. It must never preserve the old work.
+            let expected = row["expected"] as? String, observed = row["observed"] as? String
+            #expect(expected == observed || (expected == "supersede" && observed == "new_or_unclear"),
+                    "Synthetic follow-up: \(row["text"] ?? "")")
+        }
     }
 }

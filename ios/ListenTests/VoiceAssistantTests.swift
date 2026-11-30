@@ -2396,7 +2396,10 @@ private actor WorkWireDouble {
         session.receive(heard(109, "Explain the example", final: false))
         clock = 1
         session.heardQuiet(for: 1)
-        try await wait { session.modelRequests == 1 }
+        // A reservation can be withdrawn before stream() starts. Observe an actual
+        // request here so cancellation cannot change the baseline count.
+        for _ in 0..<300 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await model.waitingForCompletion)
         session.receive(heard(109, "Explain the example", final: true, revision: 2))
         session.setMicrophoneMuted(true)
         session.setMicrophoneMuted(false)
