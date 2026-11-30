@@ -127,6 +127,29 @@ private struct ParallelVoiceDouble: ModelClient {
     }
 }
 
+private actor FollowupReviewerDouble: ModelClient {
+    let routing = VoicePlannerDouble()
+    var relation = "keep"
+    var held = false
+    var calls = 0
+    var continuation: AsyncThrowingStream<ModelChunk, Error>.Continuation?
+    var waiting: Bool { continuation != nil }
+    func configure(_ value: String = "keep", held: Bool = false) { relation = value; self.held = held }
+    func finish() { if let continuation { emit(continuation) }; continuation = nil }
+    private func emit(_ c: AsyncThrowingStream<ModelChunk, Error>.Continuation) {
+        let p = ["keep", "supersede", "new_or_unclear"].map { "\"\($0)\":\($0 == relation ? 1 : 0)" }.joined(separator: ",")
+        c.yield(.text("{\"answers\":{\"followup_relation\":{\"type\":\"choice\",\"choice\":\"\(relation)\",\"confidence\":1,\"probabilities\":{\(p)}}}}")); c.finish()
+    }
+    nonisolated func stream(model: String, system: String, user: String, maxTokens: Int) -> AsyncThrowingStream<ModelChunk, Error> {
+        if system != VoiceFollowup.instructions { return routing.stream(model: model, system: system, user: user, maxTokens: maxTokens) }
+        return AsyncThrowingStream { c in Task { await self.answer(c) } }
+    }
+    private func answer(_ c: AsyncThrowingStream<ModelChunk, Error>.Continuation) {
+        calls += 1
+        if held { continuation = c } else { emit(c) }
+    }
+}
+
 private actor VoicePlannerDouble: ModelClient {
     var tier = "sol"
     var selectHint = false
@@ -1325,6 +1348,90 @@ private actor WorkWireDouble {
         #expect(result["response_id"] as? String == operation.proposedBy?.rawValue)
         #expect(result["turn_id"] as? String == original)
         #expect(await wire.calls == 1, "recording metadata cannot replay a tool")
+    }
+
+    @Test func urgencyFollowupsPreserveOneConcreteDecisionAndItsApproval() async throws {
+        let reviewer = FollowupReviewerDouble()
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#, suspended: true)
+        try await wait { session.ready }
+        session.submit("Choose the agreed synthetic option and carry it out.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await model.waitingForCompletion)
+        let original = try #require(session.state.responses.first?.id)
+        for text in ["Please hurry.", "Is that same task ready?", "Faster, please."] {
+            session.submit(text)
+            try await wait { !session.resolvingFollowup }
+            #expect(session.state.response(original)?.status == .generating)
+        }
+        #expect(await model.inputs.count == 1)
+        #expect(await reviewer.calls == 3)
+        #expect(await wire.calls == 0)
+        await model.finish()
+        try await wait { session.pending.count == 1 }
+        #expect(session.pending[0].proposedBy == original)
+        session.decide(session.pending[0], allow: true)
+        for _ in 0..<200 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func changedFollowupCannotReleaseAnOlderStandingActionWhileReviewed() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("supersede", held: true)
+        let (session, model, _, wire) = try setup(standing: true, adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#, suspended: true)
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let original = try #require(session.state.responses.first?.id)
+        session.submit("Use the other target instead.")
+        for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(session.resolvingFollowup)
+        await model.finish()
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await wire.calls == 0)
+        #expect(session.state.response(original)?.status == .generating)
+        await reviewer.finish()
+        try await wait { !session.resolvingFollowup }
+        #expect(session.state.response(original)?.status == .interrupted)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func stopAndNegationImmediatelyCancelWorkWithoutAClassifierDecision() async throws {
+        let reviewer = FollowupReviewerDouble()
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#, suspended: true)
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let original = try #require(session.state.responses.first?.id)
+        session.submit("Do not set it on.")
+        #expect(!session.resolvingFollowup)
+        #expect(session.state.response(original)?.status == .interrupted)
+        #expect(await reviewer.calls == 0)
+        session.submit("Stop")
+        #expect(!session.active)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func aLateRevisionOfAnEncouragementWithdrawsItsProtectedWork() async throws {
+        let reviewer = FollowupReviewerDouble()
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: "Waiting synthetic answer.", suspended: true)
+        try await wait { session.ready }
+        session.submit("Prepare the agreed synthetic action.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        let original = try #require(session.state.responses.first?.id)
+        session.receive(.init(segmentID: 2, isFinal: true, revision: 1, voice: nil, speaker: .unknown, text: "Please hurry.", startMs: 1000, endMs: 2000))
+        try await wait { !session.resolvingFollowup }
+        #expect(session.state.response(original)?.status == .generating)
+        session.receive(.init(segmentID: 2, isFinal: true, revision: 2, voice: nil, speaker: .unknown, text: "Please do not do that.", startMs: 1000, endMs: 2000))
+        #expect(session.state.response(original)?.status == .interrupted)
+        #expect(session.failure != nil)
+        #expect(await wire.calls == 0)
     }
 
     private func wait(_ condition: @MainActor () -> Bool) async throws {
