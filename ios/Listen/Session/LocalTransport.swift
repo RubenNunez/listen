@@ -42,7 +42,7 @@ final class LocalTransport: Transport {
     /// The analyzer's converted feed clock, not the microphone's input sample count.
     private var analyzerInputEnd = CMTime.zero
     private var muteSeal: (epoch: Int, cutoff: CMTime, finalized: Bool, overflow: Bool,
-                           segments: [UInt64: TranscriptSegment], continuation: CheckedContinuation<MicrophoneInputSeal, Never>)?
+                           startedAt: Double, drainedThrough: CMTime, segments: [UInt64: TranscriptSegment], continuation: CheckedContinuation<MicrophoneInputSeal, Never>)?
     private var sealTimeout: Task<Void, Never>?
     private var sealFinalization: Task<Void, Never>?
 
@@ -85,7 +85,7 @@ final class LocalTransport: Transport {
         let sample = CMTime(value: 1, timescale: CMTimeScale(format.sampleRate.rounded()))
         let lastSample = CMTimeSubtract(cutoff, sample)
         return await withCheckedContinuation { continuation in
-            muteSeal = (epoch, cutoff, false, false, [:], continuation)
+            muteSeal = (epoch, cutoff, false, false, ProcessInfo.processInfo.systemUptime, .zero, [:], continuation)
             RunRecorder.assistantOutput?.log("voice_recognition", ["state": "mute_finalizing", "epoch": epoch,
                 "captured_through_s": cutoff.seconds])
             // This independent timer bounds both analyzer work and result-stream
@@ -102,6 +102,7 @@ final class LocalTransport: Transport {
                     // Apple publishes results before returning; the application
                     // may still need to consume those results from its stream.
                     self.muteSeal?.finalized = true
+                    self.finishMuteSealIfDrained()
                 } catch {
                     guard let self, self.muteSeal?.epoch == epoch else { return }
                     self.finishMuteSeal(.failed)
@@ -112,6 +113,17 @@ final class LocalTransport: Transport {
 
     func cancelInputSeal() { finishMuteSeal(.cancelled) }
 
+    private func finishMuteSealIfDrained() {
+        guard let seal = muteSeal, seal.finalized, let format = analyzerFormat else { return }
+        let sample = CMTime(value: 1, timescale: CMTimeScale(format.sampleRate.rounded()))
+        // An actually consumed final result covering the final fed sample is a
+        // sufficient drain marker. finalize returning alone is not one. A result
+        // ending before trailing silence keeps the bounded deadline instead.
+        if CMTimeCompare(seal.drainedThrough, CMTimeSubtract(seal.cutoff, sample)) >= 0 {
+            finishMuteSeal(.finalized)
+        }
+    }
+
     private func finishMuteSeal(_ outcome: MicrophoneInputSeal.Outcome) {
         guard let seal = muteSeal else { return }
         muteSeal = nil
@@ -121,10 +133,12 @@ final class LocalTransport: Transport {
         let through = UInt64(Self.recordingTime(seal.cutoff.seconds, gaps: captureGaps) * 1000)
         let result = MicrophoneInputSeal(outcome: status, throughMs: through,
             analyzerThroughMs: UInt64(seal.cutoff.seconds * 1000),
+            elapsedMs: (ProcessInfo.processInfo.systemUptime - seal.startedAt) * 1000,
             segments: status == .finalized ? seal.segments.values.sorted { $0.segmentID < $1.segmentID } : [])
         discardPendingInput()
         RunRecorder.assistantOutput?.log("voice_recognition", ["state": "mute_finalization_" + status.rawValue,
-            "epoch": seal.epoch, "final_segments": result.segments.count, "captured_through_ms": through])
+            "epoch": seal.epoch, "final_segments": result.segments.count, "captured_through_ms": through,
+            "elapsed_ms": result.elapsedMs])
         seal.continuation.resume(returning: result)
     }
 
@@ -361,6 +375,10 @@ final class LocalTransport: Transport {
                     }
                     heard(String(result.text.characters), isFinal: result.isFinal,
                           marks: Self.timeMarks(in: result.text), audioEnd: result.range.end.seconds)
+                    if inputMuted, result.isFinal, muteSeal != nil {
+                        muteSeal?.drainedThrough = result.range.end
+                        finishMuteSealIfDrained()
+                    }
                 }
             } catch is CancellationError {
             } catch {
