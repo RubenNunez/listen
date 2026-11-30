@@ -5,7 +5,8 @@ import Testing
 @testable import Listen
 
 /// Explicit, local-only recognition replay. Transcript strings are output data;
-/// no assistant, model client, tool gateway, speaker or physical input is created.
+/// A real session hands text to a local fixed-response double with no bound tools.
+/// No network inference, physical input, device gateway or audible speech is used.
 @MainActor @Suite struct RecordedMuteReplayProbe {
     private struct Span { let start: Int; let end: Int }
 
@@ -77,6 +78,20 @@ import Testing
         try #require(try await AssetInventory.assetInstallationRequest(supporting: [module]) == nil,
                      "This explicit replay only uses already installed local speech assets.")
         let transport = LocalTransport(language: .de, framing: .utterance)
+        var config = VoiceAssistantConfiguration(enabled: true)
+        config.speakReplies = false; config.keepNotes = false
+        let sink = RecordedReplayModel()
+        let store = MCPStore(file: URL.temporaryDirectory.appending(path: "recorded-handoff-\(UUID())/mcp.json"),
+            readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in })
+        let session = VoiceAssistantSession(topic: Topic(name: "Synthetic local recording replay"),
+            system: try #require(ListenSystem.builtIns.first { $0.id == "voice-assistant" }),
+            configuration: config, client: sink, model: "synthetic/local", speaker: RecordedReplaySilentVoice(), toolStore: store)
+        session.start()
+        for _ in 0..<100 where !session.ready { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(session.ready)
+        session.heardQuiet(for: 0)
+        defer { session.stop() }
+        var pendingDrafts: [UInt64: TranscriptSegment] = [:]
         var ready = false, failed = false, phase = 0, events: [[String: Any]] = [], rows: [[String: Any]] = []
         let began = ProcessInfo.processInfo.systemUptime
         transport.onEvent = { event in
@@ -85,6 +100,8 @@ import Testing
             case .state(.listening, _): ready = true
             case .error: failed = true
             case .transcript(let segment):
+                if segment.isFinal { pendingDrafts[segment.segmentID] = nil } else { pendingDrafts[segment.segmentID] = segment }
+                session.receive(segment)
                 events.append(["phase": phase, "segment_id": String(segment.segmentID), "revision": segment.revision,
                     "final": segment.isFinal, "text": segment.text, "start_ms": segment.startMs, "end_ms": segment.endMs,
                     "probe_t": ProcessInfo.processInfo.systemUptime - began])
@@ -92,7 +109,7 @@ import Testing
             }
         }
         func save() throws {
-            let artifact: [String: Any] = ["scope": "Local recorded-audio ASR replay only. Original generated mute silence was verified and skipped. No model, tool, assistant, microphone or speaker. Accelerated replay timings are not live response latency.",
+            let artifact: [String: Any] = ["scope": "Local recorded-audio ASR and real-session handoff to a fixed-response local double. Original generated mute silence was verified and skipped. No network model, bound tool, microphone or audible speaker. Accelerated replay timings are not live response latency.",
                 "audio_sha256": SHA256.hash(data: wav).map { String(format: "%02x", $0) }.joined(),
                 "skipped_muted_samples": plan.reduce(0) { $0 + $1.end - $1.start }, "mute_boundaries": plan.count,
                 "seals": rows, "transcripts": events]
@@ -117,19 +134,41 @@ import Testing
                 try await Task.sleep(for: .milliseconds(20))
             }
             let before = events.count
+            let drafts = pendingDrafts.values.sorted { $0.segmentID < $1.segmentID }
+            let boundary = session.setMicrophoneMuted(true)
             let seal = await transport.sealInputBeforeMute()
+            let valid = seal.completing(drafts, borrowedPrefix: false) != nil
+            let handedOff = boundary.map { session.completeMicrophoneMute(seal, boundary: $0) } ?? false
             #expect(events.count == before, "No ordinary transcripts may escape while input is muted")
             rows.append(["phase": phase, "source_start_ms": Double(sourceStart) / 16,
                 "source_end_ms": Double(end) / 16, "outcome": seal.outcome.rawValue,
                 "elapsed_ms": seal.elapsedMs, "analyzer_through_ms": seal.analyzerThroughMs,
+                "captured_through_ms": seal.throughMs, "pending_drafts": drafts.count,
+                "complete_provider_validation": valid, "handed_off": handedOff,
                 "provider_finals": seal.segments.map { ["segment_id": String($0.segmentID), "revision": $0.revision,
                     "text": $0.text, "start_ms": $0.startMs, "end_ms": $0.endMs] as [String: Any] }])
             try save()
             try #require(!failed)
             // The owner may unmute even after a timeout; recovery is never gated.
             transport.setInputMuted(false)
+            session.setMicrophoneMuted(false)
+            pendingDrafts.removeAll()
             cursor = index < plan.count ? plan[index].end : end
         }
         #expect(!events.isEmpty && rows.count == plan.count + 1)
     }
+}
+
+private actor RecordedReplayModel: ModelClient {
+    nonisolated func stream(model: String, system: String, user: String, maxTokens: Int) -> AsyncThrowingStream<ModelChunk, Error> {
+        AsyncThrowingStream { c in c.yield(.text("Recorded request received by the local test sink.")); c.finish() }
+    }
+}
+
+@MainActor private final class RecordedReplaySilentVoice: AssistantSpeechOutput {
+    var began: ((ConversationResponseID) -> Void)?
+    var finished: ((ConversationResponseID) -> Void)?
+    var cancelled: ((ConversationResponseID) -> Void)?
+    func speak(_ text: String, response: ConversationResponseID, language: Language) {}
+    func stop() {}
 }

@@ -239,7 +239,7 @@ struct AssistantView: View {
     private func permission(_ request: ConversationOperationRequest) -> some View {
         let bound = assistant.tools.first { $0.capability == request.capability }
         return AssistantActionSheet(request: request, tool: bound?.descriptor, service: bound?.binding?.name,
-            language: assistant.language, canConfirm: !assistant.resolvingFollowup,
+            language: assistant.language, canConfirm: assistant.canConfirmActions,
             allow: { remember in decide(request, allow: true, remember: remember) },
             deny: { decide(request, allow: false) })
     }
