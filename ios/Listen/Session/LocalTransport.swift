@@ -41,8 +41,16 @@ final class LocalTransport: Transport {
     private var inputCancellation: Task<Void, Never>?
     /// The analyzer's converted feed clock, not the microphone's input sample count.
     private var analyzerInputEnd = CMTime.zero
+    private var muteSeal: (epoch: Int, cutoff: CMTime, finalized: Bool, overflow: Bool,
+                           segments: [UInt64: TranscriptSegment], continuation: CheckedContinuation<MicrophoneInputSeal, Never>)?
+    private var sealTimeout: Task<Void, Never>?
+    private var sealFinalization: Task<Void, Never>?
 
     func setInputMuted(_ muted: Bool) {
+        // Invalidate before reopening the feed. An old seal can never complete a
+        // new turn, and recognition recovery never waits for the finalizer.
+        if !muted { finishMuteSeal(.cancelled) }
+        guard inputMuted != muted else { return }
         inputMuted = muted
         let now = ProcessInfo.processInfo.systemUptime
         if !muted {
@@ -55,6 +63,72 @@ final class LocalTransport: Transport {
         }
         if mutedAt == nil { mutedAt = now }
         inputEpoch += 1
+        discardPendingInput()
+    }
+
+    func sealInputBeforeMute() async -> MicrophoneInputSeal {
+        guard !inputMuted else { return .init(outcome: .cancelled) }
+        inputMuted = true
+        mutedAt = ProcessInfo.processInfo.systemUptime
+        inputEpoch += 1
+        // This path is for the assistant's revisable whole utterance only. A
+        // sentence refiner/answer engine must not start work from muted callbacks.
+        guard case .utterance = framing, refiner == nil, answers == nil, listening,
+              let analyzer, let format = analyzerFormat, analyzerInputEnd.seconds > 0 else {
+            discardPendingInput()
+            return .init(outcome: .unsupported)
+        }
+        inputCancellation?.cancel()
+        let epoch = inputEpoch, cutoff = analyzerInputEnd
+        // finalize is inclusive. Use the last sample actually yielded in the
+        // converted analyzer format, never the input clock or exclusive end.
+        let sample = CMTime(value: 1, timescale: CMTimeScale(format.sampleRate.rounded()))
+        let lastSample = CMTimeSubtract(cutoff, sample)
+        return await withCheckedContinuation { continuation in
+            muteSeal = (epoch, cutoff, false, false, [:], continuation)
+            RunRecorder.assistantOutput?.log("voice_recognition", ["state": "mute_finalizing", "epoch": epoch,
+                "captured_through_s": cutoff.seconds])
+            // This independent timer bounds both analyzer work and result-stream
+            // drainage. Cancellation of a child task must not gate unmute.
+            sealTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(1_200))
+                guard !Task.isCancelled, let self, self.muteSeal?.epoch == epoch else { return }
+                self.finishMuteSeal(self.muteSeal?.finalized == true ? .finalized : .timedOut)
+            }
+            sealFinalization = Task { [weak self] in
+                do {
+                    try await analyzer.finalize(through: lastSample)
+                    guard !Task.isCancelled, let self, self.muteSeal?.epoch == epoch else { return }
+                    // Apple publishes results before returning; the application
+                    // may still need to consume those results from its stream.
+                    self.muteSeal?.finalized = true
+                } catch {
+                    guard let self, self.muteSeal?.epoch == epoch else { return }
+                    self.finishMuteSeal(.failed)
+                }
+            }
+        }
+    }
+
+    func cancelInputSeal() { finishMuteSeal(.cancelled) }
+
+    private func finishMuteSeal(_ outcome: MicrophoneInputSeal.Outcome) {
+        guard let seal = muteSeal else { return }
+        muteSeal = nil
+        sealTimeout?.cancel(); sealTimeout = nil
+        sealFinalization?.cancel(); sealFinalization = nil
+        let status: MicrophoneInputSeal.Outcome = seal.overflow ? .failed : outcome
+        let through = UInt64(Self.recordingTime(seal.cutoff.seconds, gaps: captureGaps) * 1000)
+        let result = MicrophoneInputSeal(outcome: status, throughMs: through,
+            analyzerThroughMs: UInt64(seal.cutoff.seconds * 1000),
+            segments: status == .finalized ? seal.segments.values.sorted { $0.segmentID < $1.segmentID } : [])
+        discardPendingInput()
+        RunRecorder.assistantOutput?.log("voice_recognition", ["state": "mute_finalization_" + status.rawValue,
+            "epoch": seal.epoch, "final_segments": result.segments.count, "captured_through_ms": through])
+        seal.continuation.resume(returning: result)
+    }
+
+    private func discardPendingInput() {
         let cutoff = analyzerInputEnd
         discardThrough = cutoff.seconds
         committedSentences = 0
@@ -280,7 +354,11 @@ final class LocalTransport: Transport {
                 print("[Listen] transcribing \(locale.identifier), format \(String(describing: analyzerFormat))")
                 emit(.state(.listening, reason: nil))
                 for try await result in transcriber.results {
-                    guard !inputMuted, result.range.start.seconds >= discardThrough else { continue }
+                    guard result.range.start.seconds >= discardThrough else { continue }
+                    if inputMuted {
+                        guard let seal = muteSeal, seal.epoch == inputEpoch, result.isFinal,
+                              CMTimeCompare(result.range.end, seal.cutoff) <= 0 else { continue }
+                    }
                     heard(String(result.text.characters), isFinal: result.isFinal,
                           marks: Self.timeMarks(in: result.text), audioEnd: result.range.end.seconds)
                 }
@@ -624,6 +702,7 @@ final class LocalTransport: Transport {
     }
 
     private func teardown() {
+        finishMuteSeal(.cancelled)
         inputCancellation?.cancel(); inputCancellation = nil
         analyzerInputEnd = .zero
         discardThrough = 0
@@ -648,11 +727,23 @@ final class LocalTransport: Transport {
     private func emit(_ event: ServerEvent) {
         var event = event
         if case .transcript(var segment) = event {
-            guard !inputMuted else { return }
             acousticSupport[segment.segmentID] = inputActivity.supports(startMs: segment.startMs, endMs: segment.endMs)
             if acousticSupport.count > 256, let oldest = acousticSupport.keys.min() { acousticSupport[oldest] = nil }
             segment.startMs = UInt64(Self.recordingTime(Double(segment.startMs) / 1000, gaps: captureGaps) * 1000)
             segment.endMs = UInt64(Self.recordingTime(Double(segment.endMs) / 1000, gaps: captureGaps) * 1000)
+            if inputMuted {
+                // These finals leave only through the explicit seal result. No
+                // ordinary event, recognizer partial, model or refiner sees them.
+                if muteSeal != nil, segment.isFinal {
+                    // Never accept a final prefix while silently dropping a
+                    // later unsupported part that might contain a constraint.
+                    if acousticSupport[segment.segmentID] != true { muteSeal?.overflow = true }
+                    else if muteSeal!.segments.count < 64 || muteSeal!.segments[segment.segmentID] != nil {
+                        muteSeal?.segments[segment.segmentID] = segment
+                    } else { muteSeal?.overflow = true }
+                }
+                return
+            }
             event = .transcript(segment)
         }
         seq += 1
