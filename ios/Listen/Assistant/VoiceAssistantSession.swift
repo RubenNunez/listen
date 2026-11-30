@@ -574,6 +574,7 @@ final class VoiceAssistantSession {
             // Partials can yield immediately; do not wait for a final sentence or pause.
             yieldToRecognizedSpeech(source: "recognized_words")
         }
+        if unsubmittedInput != nil { dismissUnsubmittedInput() }
         if segment.isFinal { VoiceTiming.note("voice_heard", ["text": segment.text]) }
         if endsTurnsAtPauses, ready { gather(segment); return }
         if segment.isFinal, requestsStop(segment.text) {
@@ -821,7 +822,7 @@ final class VoiceAssistantSession {
     /// Text input uses the same path and remains useful when acoustic recognition is unavailable.
     func submit(_ text: String) {
         guard active, ready, !paused, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if microphoneMuted { dismissUnsubmittedInput() }
+        if microphoneMuted || unsubmittedInput != nil { dismissUnsubmittedInput() }
         lastUser = String(text.prefix(8000))
         if requestsStop(lastUser) { requestStop(); return }
         send(.utteranceCommitted(turn: .init(UUID().uuidString), text: lastUser, speaker: .unknown))

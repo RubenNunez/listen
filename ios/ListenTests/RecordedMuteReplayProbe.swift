@@ -134,17 +134,27 @@ import Testing
                 try await Task.sleep(for: .milliseconds(20))
             }
             let before = events.count
+            let receivedBefore = await sink.inputs.count
             let drafts = pendingDrafts.values.sorted { $0.segmentID < $1.segmentID }
             let boundary = session.setMicrophoneMuted(true)
             let seal = await transport.sealInputBeforeMute()
             let valid = seal.completing(drafts, borrowedPrefix: false) != nil
             let handedOff = boundary.map { session.completeMicrophoneMute(seal, boundary: $0) } ?? false
+            for _ in 0..<100 where session.thinking { try await Task.sleep(for: .milliseconds(5)) }
+            let received = await sink.inputs
+            if handedOff { #expect(received.count > receivedBefore, "A sealed turn must reach the actual local model stream") }
+            let payload = received.last.flatMap { try? JSONDecoder().decode(HarnessValue.self, from: Data($0.utf8)) }
+            let latestText: String?
+            if case .array(let messages) = payload?.object?["messages"] {
+                latestText = messages.last(where: { $0.object?["role"]?.string == "user" })?.object?["text"]?.string
+            } else { latestText = nil }
             #expect(events.count == before, "No ordinary transcripts may escape while input is muted")
             rows.append(["phase": phase, "source_start_ms": Double(sourceStart) / 16,
                 "source_end_ms": Double(end) / 16, "outcome": seal.outcome.rawValue,
                 "elapsed_ms": seal.elapsedMs, "analyzer_through_ms": seal.analyzerThroughMs,
                 "captured_through_ms": seal.throughMs, "pending_drafts": drafts.count,
                 "complete_provider_validation": valid, "handed_off": handedOff,
+                "local_sink_received": received.count - receivedBefore, "local_sink_latest_text": latestText ?? "",
                 "provider_finals": seal.segments.map { ["segment_id": String($0.segmentID), "revision": $0.revision,
                     "text": $0.text, "start_ms": $0.startMs, "end_ms": $0.endMs] as [String: Any] }])
             try save()
@@ -156,13 +166,16 @@ import Testing
             cursor = index < plan.count ? plan[index].end : end
         }
         #expect(!events.isEmpty && rows.count == plan.count + 1)
+        #expect(rows.contains { $0["handed_off"] as? Bool == true && ($0["local_sink_received"] as? Int ?? 0) > 0 })
     }
 }
 
 private actor RecordedReplayModel: ModelClient {
+    var inputs: [String] = []
     nonisolated func stream(model: String, system: String, user: String, maxTokens: Int) -> AsyncThrowingStream<ModelChunk, Error> {
-        AsyncThrowingStream { c in c.yield(.text("Recorded request received by the local test sink.")); c.finish() }
+        AsyncThrowingStream { c in Task { await self.receive(user); c.yield(.text("Recorded request received by the local test sink.")); c.finish() } }
     }
+    private func receive(_ input: String) { inputs.append(input) }
 }
 
 @MainActor private final class RecordedReplaySilentVoice: AssistantSpeechOutput {
