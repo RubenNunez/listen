@@ -108,6 +108,7 @@ final class SessionModel {
                         self.recorder?.log("voice_input_seal", ["state": result.outcome.rawValue,
                             "captured_through_ms": result.throughMs, "final_segments": result.segments.count,
                             "analyzer_through_ms": result.analyzerThroughMs,
+                            "elapsed_ms": result.elapsedMs,
                             "handed_off": submitted])
                         if submitted { for segment in result.segments { self.recorder?.log(.transcript(segment)) } }
                     }

@@ -7,6 +7,7 @@ struct MicrophoneInputSeal: Sendable {
     var outcome: Outcome
     var throughMs: UInt64 = 0
     var analyzerThroughMs: UInt64 = 0
+    var elapsedMs: Double = 0
     var segments: [TranscriptSegment] = []
 
     /// Every unfinished part must have its own provider-final revision. Keeping
