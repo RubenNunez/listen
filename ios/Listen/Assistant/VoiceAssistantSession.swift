@@ -50,6 +50,7 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var followupWork: Set<ConversationResponseID> = []
     @ObservationIgnored private var heldFollowupEvents: [ConversationEvent.Kind] = []
     @ObservationIgnored private var keptFollowupParents: [ConversationTurnID: Set<ConversationResponseID>] = [:]
+    @ObservationIgnored private var combinedFollowupParents: [ConversationTurnID: Set<ConversationResponseID>] = [:]
     @ObservationIgnored private var supersededReports: Set<ConversationOperationID> = []
     private(set) var settling = false
     /// The reply's voice is playing: not only asked to speak, but audible.
@@ -762,7 +763,10 @@ final class VoiceAssistantSession {
     private func recognitionChanged(_ segment: TranscriptSegment, turns: [String]) {
         let affected = Set(turns.map(ConversationTurnID.init))
         var responses = Set(state.responses.filter { $0.inReplyTo.map(affected.contains) == true }.map(\.id))
-        for id in affected { responses.formUnion(keptFollowupParents[id] ?? []) }
+        for id in affected {
+            responses.formUnion(keptFollowupParents[id] ?? [])
+            responses.formUnion(combinedFollowupParents[id] ?? [])
+        }
         if followupTurns.contains(where: { affected.contains($0.id) }) {
             responses.formUnion(followupWork)
             discardFollowup()
@@ -1150,6 +1154,9 @@ final class VoiceAssistantSession {
                 relation = VoiceFollowup.read(raw)
             } catch { /* Unavailable or uncertain classification keeps the normal replacement path. */ }
             guard !Task.isCancelled, active, !paused, followupEpoch == epoch else { return }
+            // Two overlapping, unresolved turns may contain a correction followed by
+            // urgency. Never let the last phrase classify away the earlier condition.
+            if turns.count > 1 { relation = .newOrUnclear }
             let held = heldFollowupEvents
             let workRemains = !held.isEmpty || state.responses.contains { work.contains($0.id) && $0.status == .generating }
                 || state.operations.contains { !$0.state.isFinal && $0.request.proposedBy.map(work.contains) == true }
@@ -1180,7 +1187,9 @@ final class VoiceAssistantSession {
                     }
                 }
                 if relation == .supersede { withdrawSuperseded(work) }
-                generateRequest(turn)
+                var combined = turn
+                combined.text = turns.map(\.text).joined(separator: "\n")
+                generateRequest(combined, relatedTurns: turns.dropLast().map(\.id))
             }
         }
     }
@@ -1227,7 +1236,8 @@ final class VoiceAssistantSession {
         generateRequest(turn, refreshingObservation: refreshingObservation)
     }
 
-    private func generateRequest(_ turn: ConversationTurn, refreshingObservation: Bool = false) {
+    private func generateRequest(_ turn: ConversationTurn, refreshingObservation: Bool = false,
+                                 relatedTurns: [ConversationTurnID] = []) {
         if !refreshingObservation { images.cancel() }
         lastToolDetail = nil
         // Interrupt old generation, while already dispatched tools keep their own state.
@@ -1245,6 +1255,18 @@ final class VoiceAssistantSession {
             return
         }
         let response = ConversationResponseID(UUID().uuidString)
+        let previousVersions = Set(state.responses.filter { $0.inReplyTo == turn.id }.map(\.id))
+        for id in Array(keptFollowupParents.keys) where !(keptFollowupParents[id] ?? []).isDisjoint(with: previousVersions) {
+            keptFollowupParents[id, default: []].insert(response)
+        }
+        for id in Array(combinedFollowupParents.keys) where !(combinedFollowupParents[id] ?? []).isDisjoint(with: previousVersions) {
+            combinedFollowupParents[id, default: []].insert(response)
+        }
+        for id in relatedTurns { combinedFollowupParents[id, default: []].insert(response) }
+        if combinedFollowupParents.count > 64 {
+            let recent = Set(state.turns.suffix(64).map(\.id))
+            combinedFollowupParents = combinedFollowupParents.filter { recent.contains($0.key) }
+        }
         trace.response(response.rawValue, turn: turn.id.rawValue, purpose: "answer")
         routingResponses.insert(response)
         mainReservations.insert(response)
@@ -2221,7 +2243,7 @@ final class VoiceAssistantSession {
     /// not spoken at all.
     private func acknowledge(_ response: ConversationResponseID, text: String, kind: String) {
         acknowledgementTimer = nil
-        guard active, !paused, !hearing, (kind == "model_opening" ? lastReplyID != response : !answerTextStarted.contains(response)), configuration.speakReplies, !speaking, spoken == nil,
+        guard active, !paused, !hearing, !resolvingFollowup, (kind == "model_opening" ? lastReplyID != response : !answerTextStarted.contains(response)), configuration.speakReplies, !speaking, spoken == nil,
               preview.playing == nil, !ThinkingCuePreview.shared.playing, state.response(response)?.status == .generating else {
             VoiceTiming.note("voice_acknowledgement", ["request_id": response.rawValue, "state": "skipped"])
             record?("voice_acknowledgement", ["request_id": response.rawValue, "state": "skipped", "purpose": kind])
