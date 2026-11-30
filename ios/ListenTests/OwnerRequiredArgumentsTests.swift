@@ -103,6 +103,19 @@ import Testing
         }
     }
 
+    @MainActor @Test func aRemovedOwnerRequiredFieldLeavesTheBindingUnavailable() async throws {
+        let wire = Wire()
+        let store = MCPStore(file: URL.temporaryDirectory.appending(path: "missing-required-\(UUID())/mcp.json"),
+            readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in },
+            makeClient: { binding, _ in try MCPClient(endpoint: binding.endpoint, revision: .legacy,
+                exchange: { try await wire.send($0, id: $1) }) })
+        try store.save(.init(name: "Synthetic changed schema", endpoint: URL(string: "https://synthetic.invalid/mcp")!,
+            permissions: [.init(id: "demo.changed", tool: "switch_demo", requiredArguments: ["removed_target"])]))
+        let result = await store.resolve(["demo.changed"])
+        #expect(result.tools.isEmpty && result.missing == ["demo.changed"])
+        #expect(await wire.calls == 0)
+    }
+
     @Test func theEditorOffersOnlyWhatTheServerLeavesOptional() {
         #expect(MCPRequiredArgumentChoice.optional(in: Self.tool) == [
             .init(key: "area", label: "Area"), .init(key: "kind", label: "Kind"), .init(key: "level", label: "level")])
