@@ -94,3 +94,5 @@ into its schema. Display metadata never decides a permission.
 Listen cannot verify that a service's sentence is true. It trusts the servers the owner
 connected only as far as their own reports; the status and the `isError` flag bound what
 those reports can claim.
+
+If a server removes or renames an argument required by the owner, the stored binding stays unavailable until the owner reviews it. Resolution never silently drops that requirement and releases a broader default.
