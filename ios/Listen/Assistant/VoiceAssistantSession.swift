@@ -902,7 +902,7 @@ final class VoiceAssistantSession {
         microphoneSealID = nil
         microphoneSealAtTurn = nil
         microphoneMuted = muted
-        if muted { unsubmittedInput = turn.isEmpty ? nil : turnText }
+        if muted, !turn.isEmpty { unsubmittedInput = turnText }
         // Muting closes the person's input. Finished sentences may still be waiting
         // for an acoustic pause, especially in a noisy room: do not silently lose
         // them. Submit a completely finalized turn through the normal turn/permission
@@ -912,12 +912,12 @@ final class VoiceAssistantSession {
         if muted, active, ready, !paused, turnPrefix == nil, !turn.isEmpty, turn.allSatisfy(\.isFinal) {
             record?("voice_turn_boundary", ["reason": "microphone_muted", "sentences": turn.count])
             endTurn()
+            unsubmittedInput = nil
         }
         if muted, active, ready, !paused, turnPrefix == nil, !turn.isEmpty {
             microphoneSealID = UUID()
             microphoneSealAtTurn = state.turns.last(where: { $0.status == .committed })?.id
         }
-        if muted, turn.isEmpty { unsubmittedInput = nil }
         // Keep generation, playback and concrete operation receipts alive.
         // An unfinished turn is frozen until its one-shot seal completes or the
         // owner unmutes. Ordinary receive/quiet paths remain blocked while muted.
