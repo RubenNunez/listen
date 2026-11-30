@@ -2,20 +2,29 @@ import SwiftUI
 
 struct MCPAccountSection: View {
     var store = MCPStore.shared
+    @Environment(\.locale) private var locale
+    @AppStorage(MCPConnectionCopy.languagePreferenceKey) private var interfaceLanguage = MCPConnectionCopy.Preference.system
+    private var copy: MCPConnectionCopy { .init(locale: locale, preference: interfaceLanguage) }
     var body: some View {
         Section {
+            Picker(copy.text(.interfaceLanguage), selection: $interfaceLanguage) {
+                Text(copy.text(.systemLanguage)).tag(MCPConnectionCopy.Preference.system)
+                Text("Deutsch").tag(MCPConnectionCopy.Preference.de)
+                Text("English").tag(MCPConnectionCopy.Preference.en)
+            }
+            .accessibilityIdentifier("mcp.interfaceLanguage")
             ForEach(store.servers) { server in
                 NavigationLink { MCPServerEditor(store: store, original: server) } label: {
-                    LabeledContent(server.name, value: "\(server.permissions.count) tools enabled")
+                    LabeledContent(server.name, value: copy.toolCount(server.permissions.count))
                 }.tint(.primary)
             }
-            NavigationLink("Add MCP server") {
+            NavigationLink(copy.text(.addServer)) {
                 MCPServerEditor(store: store, original: .init(name: "", endpoint: URL(string: "https://localhost/mcp")!))
             }
                 .disabled(store.problem != nil)
             if let problem = store.problem { Text(problem).foregroundStyle(.red) }
-        } header: { Text("Voice assistant tools") } footer: {
-            Text("Connect your own service over HTTPS or use HTTP on your local network. Choose its tools here, then add their capability IDs to a Voice assistant system. Each use asks for confirmation unless you explicitly allow it beforehand.")
+        } header: { Text(copy.text(.section)) } footer: {
+            Text(copy.text(.sectionHelp))
         }
     }
 }
@@ -45,6 +54,9 @@ private struct MCPServerEditor: View {
     @State private var failure: String?
     @State private var checking = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @AppStorage(MCPConnectionCopy.languagePreferenceKey) private var interfaceLanguage = MCPConnectionCopy.Preference.system
+    private var copy: MCPConnectionCopy { .init(locale: locale, preference: interfaceLanguage) }
 
     init(store: MCPStore, original: MCPServerBinding) {
         self.store = store
@@ -69,97 +81,147 @@ private struct MCPServerEditor: View {
         })
     }
 
+    private func failureText(_ error: Error, fallback: MCPConnectionCopy.Label) -> String {
+        guard let error = error as? MCPFailure else { return copy.text(fallback) }
+        switch error {
+        case .endpoint: return copy.text(.endpointError)
+        case .authentication: return copy.text(.authenticationError)
+        case .unavailable: return copy.text(.unavailableError)
+        case .unsupported: return copy.text(.unsupportedError)
+        case .invalidResponse: return copy.text(.invalidResponseError)
+        case .tooLarge: return copy.text(.tooLargeError)
+        case .remote: return copy.text(.remoteError)
+        }
+    }
+
+    private func checkConnection() async {
+        guard !checking else { return }
+        checking = true; failure = nil
+        defer { checking = false }
+        let address = endpoint, enteredToken = token, removingToken = clearToken, revision = draft.revision
+        do {
+            guard let url = URL(string: address), MCPClient.validEndpoint(url) else { throw MCPFailure.endpoint }
+            var server = draft
+            server.endpoint = url
+            let discovered = try await store.discover(server, token: removingToken ? "" : (enteredToken.isEmpty ? nil : enteredToken))
+            guard !Task.isCancelled, endpoint == address, token == enteredToken, clearToken == removingToken,
+                  draft.revision == revision else { return }
+            draft.endpoint = url
+            tools = discovered
+        } catch {
+            guard !Task.isCancelled, endpoint == address, token == enteredToken, clearToken == removingToken,
+                  draft.revision == revision else { return }
+            failure = failureText(error, fallback: .checkError)
+        }
+    }
+
     var body: some View {
         Form {
-            Section("Your server") {
-                TextField("Name", text: $draft.name)
-                TextField("MCP endpoint", text: $endpoint)
+            Section(copy.text(.server)) {
+                TextField(copy.text(.name), text: $draft.name)
+                TextField(copy.text(.endpoint), text: $endpoint)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 if URL(string: endpoint)?.scheme == "http" {
-                    Text("HTTP sends the server token and tool data unencrypted on your local network.")
+                    Text(copy.text(.httpNotice))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Picker("Protocol version", selection: $draft.revision) {
+                Picker(copy.text(.revision), selection: $draft.revision) {
                     ForEach(MCPRevision.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                SecureField("Server token (optional)", text: $token)
+                SecureField(copy.text(.token), text: $token)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 if store.servers.contains(where: { $0.id == original.id }) {
-                    Toggle("Remove saved token", isOn: $clearToken)
-                    Text("An empty token field keeps the existing token. Changing the endpoint clears it.").font(.caption).foregroundStyle(.secondary)
+                    Toggle(copy.text(.clearToken), isOn: $clearToken)
+                    Text(copy.text(.tokenHelp)).font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Check server and list tools") {
-                    checking = true
-                    failure = nil
-                    Task {
-                        defer { checking = false }
-                        do {
-                            guard let url = URL(string: endpoint), MCPClient.validEndpoint(url) else { throw MCPFailure.endpoint }
-                            draft.endpoint = url
-                            tools = try await store.discover(draft, token: clearToken ? "" : (token.isEmpty ? nil : token))
-                        } catch { failure = (error as? MCPFailure)?.errorDescription ?? "The MCP connection could not be checked." }
-                    }
+                Button(copy.text(.check)) {
+                    Task { await checkConnection() }
                 }.disabled(checking)
-                if checking { ProgressView("Checking your server") }
+                if checking { ProgressView(copy.text(.checking)) }
             }
             Section {
                 ForEach(tools, id: \.name) { tool in
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle(tool.name, isOn: Binding(get: { draft.permissions.contains(where: { $0.tool == tool.name }) }, set: { enabled in
+                        Toggle(isOn: Binding(get: { draft.permissions.contains(where: { $0.tool == tool.name }) }, set: { enabled in
                             if enabled {
                                 let alias = "mcp-\(draft.id.uuidString.prefix(8).lowercased()).\(tool.name)"
                                 draft.permissions.append(.init(id: alias, tool: tool.name))
                             } else { draft.permissions.removeAll { $0.tool == tool.name } }
-                        })).disabled(tool.fields == nil && !draft.permissions.contains(where: { $0.tool == tool.name }))
-                        if !tool.description.isEmpty { Text(tool.description).font(.caption).foregroundStyle(.secondary) }
-                        if tool.fields == nil { Text("Unavailable: this tool needs a schema or MCP feature not supported by this build.").font(.caption).foregroundStyle(.orange) }
+                        })) { Text(verbatim: tool.displayName) }
+                        .disabled(tool.fields == nil && !draft.permissions.contains(where: { $0.tool == tool.name }))
+                        DisclosureGroup(copy.text(.technicalDetails)) {
+                            LabeledContent(copy.text(.toolName)) {
+                                Text(verbatim: tool.name).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                            if !tool.description.isEmpty {
+                                Text(verbatim: tool.description).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        if tool.fields == nil { Text(copy.text(.unavailable)).font(.caption).foregroundStyle(.orange) }
                     }
                 }
                 ForEach(draft.permissions.map(\.tool), id: \.self) { tool in
                     VStack(alignment: .leading) {
-                        Text(tool).font(.subheadline.weight(.semibold))
-                        TextField("Capability ID for a system", text: permission(tool, \.id, fallback: ""))
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Toggle("Allow without asking each time", isOn: permission(tool, \.withoutConfirmation, fallback: false))
+                        Text(verbatim: tools.first(where: { $0.name == tool })?.displayName ?? tool)
+                            .font(.subheadline.weight(.semibold))
+                        DisclosureGroup(copy.text(.technicalDetails)) {
+                            LabeledContent(copy.text(.toolName)) {
+                                Text(verbatim: tool).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                            TextField(copy.text(.capability), text: permission(tool, \.id, fallback: ""))
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
+                        Toggle(copy.text(.withoutConfirmation), isOn: permission(tool, \.withoutConfirmation, fallback: false))
+                        Text(copy.text(.confirmationHelp)).font(.caption).foregroundStyle(.secondary)
                         if let schema = tools.first(where: { $0.name == tool }) {
                             let choices = MCPRequiredArgumentChoice.optional(in: schema)
                             if !choices.isEmpty {
-                                Text("Always require").font(.caption.weight(.semibold)).padding(.top, 4)
+                                Text(copy.text(.alwaysRequire)).font(.caption.weight(.semibold)).padding(.top, 4)
                                 ForEach(choices) { choice in
-                                    Toggle(choice.label, isOn: requires(tool, choice.key))
+                                    Toggle(isOn: requires(tool, choice.key)) { Text(verbatim: choice.label) }
                                 }
-                                Text("A call without a value for a required detail is not sent, so it cannot fall back to the server's broadest default.")
+                                Text(copy.text(.requiredHelp))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         } else if let names = draft.permissions.first(where: { $0.tool == tool })?.effectiveRequiredArguments, !names.isEmpty {
-                            Text("Always required: \(names.joined(separator: ", ")). Check the server to change this.")
+                            Text(copy.requiredArguments(names))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        Button("Remove permission", role: .destructive) { draft.permissions.removeAll { $0.tool == tool } }
+                        Button(copy.text(.removePermission), role: .destructive) { draft.permissions.removeAll { $0.tool == tool } }
                     }
                 }
-            } header: { Text("Tools you allow") } footer: {
-                Text("A capability ID is a local binding, not a credential. Only systems naming that ID can request it. Tool descriptions are supplied by your server. Changes apply to the next assistant session.")
+            } header: { Text(copy.text(.permissions)) } footer: {
+                Text(copy.text(.permissionsHelp))
             }
             if let failure { Text(failure).foregroundStyle(.red) }
             if store.servers.contains(where: { $0.id == original.id }) {
-                Button("Remove this connection", role: .destructive) {
+                Button(copy.text(.removeConnection), role: .destructive) {
                     do { try store.remove(original.id); dismiss() }
-                    catch { failure = "The connection could not be removed. Reopen this view." }
+                    catch { failure = copy.text(.removeError) }
                 }
             }
         }
-        .navigationTitle("MCP server")
+        .navigationTitle(copy.text(.title))
+        .task {
+            if store.servers.contains(where: { $0.id == original.id }) { await checkConnection() }
+        }
+        .onChange(of: endpoint) { _, _ in tools = [] }
+        .onChange(of: token) { _, _ in tools = [] }
+        .onChange(of: clearToken) { _, _ in tools = [] }
+        .onChange(of: draft.revision) { _, _ in tools = [] }
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .cancellationAction) { Button(copy.text(.cancel)) { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") {
+                Button(copy.text(.save)) {
                     do {
                         guard let url = URL(string: endpoint), MCPClient.validEndpoint(url) else { throw MCPFailure.endpoint }
                         draft.endpoint = url
                         try store.save(draft, newToken: clearToken ? "" : (token.isEmpty ? nil : token))
                         dismiss()
-                    } catch { failure = (error as? MCPFailure)?.errorDescription ?? "Could not save. Reopen this view if connections changed elsewhere." }
+                    } catch {
+                        // A local store validation/conflict is not a server response.
+                        failure = (error as? MCPFailure) == .authentication ? copy.text(.authenticationError) : copy.text(.saveError)
+                    }
                 }.disabled(checking)
             }
         }
