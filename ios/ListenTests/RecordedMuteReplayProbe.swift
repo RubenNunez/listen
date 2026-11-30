@@ -148,6 +148,10 @@ import Testing
             if case .array(let messages) = payload?.object?["messages"] {
                 latestText = messages.last(where: { $0.object?["role"]?.string == "user" })?.object?["text"]?.string
             } else { latestText = nil }
+            if handedOff {
+                let expected = try #require(seal.completing(drafts, borrowedPrefix: false)).map(\.text).joined(separator: " ")
+                #expect(latestText == expected, "The sink must receive the entire provider-final request, including its constraints")
+            }
             #expect(events.count == before, "No ordinary transcripts may escape while input is muted")
             rows.append(["phase": phase, "source_start_ms": Double(sourceStart) / 16,
                 "source_end_ms": Double(end) / 16, "outcome": seal.outcome.rawValue,
