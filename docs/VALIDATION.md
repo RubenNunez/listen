@@ -398,9 +398,8 @@ Listen now reads a server's MCP `instructions` (`server/discover`, or `initializ
 the legacy revision) and passes them as `service_guidance` beside that server's tool
 IDs, as described in [Spoken tool results](TOOL_RESULTS.md#before-a-turn-service-guidance).
 Before, Listen ignored them, so a server's own rules only reached the model through
-tool descriptions or through rules written into Listen. This is the place for the
-media rules that Listen's planner still carries (RubenNunez/listen#15); moving them
-is a separate step that needs a measured comparison first.
+tool descriptions or through rules written into Listen. The media rules that Listen's
+prompts carried have since moved there; see the next section.
 
 `ServiceGuidanceTests` cover discovery on both revisions, caching, unsafe or oversized
 text, a failing discovery and grouping per server. A session test checks that the
@@ -461,3 +460,30 @@ The existing reversal probe (`realModelsKeepReversalsAndRoomContinuationsOnTheLa
 also passed all seven turns with the general prompt. No device was switched; the
 editor was not checked on a device.
 
+### General rules in Listen, media rules from the server
+
+Listen's reply and planning prompts no longer mention seasons, episodes, playback,
+watching or audio tracks (RubenNunez/listen#15). They keep general forms of the same
+rules: a request for suggestions starts no action, a broad request is not narrowed to
+one default, an offered alternative needs explicit acceptance and then keeps exactly
+the offered values, an explicit constraint such as a language is binding, and a claim
+about what was done or where something stopped needs an observed tool result. How a
+media server maps "irgendeine Folge" to its arguments comes from that server's own
+instructions.
+
+`MediaGuidanceProbe`, same setup as above, measured on 28 November 2026:
+
+| Listen prompts | Server instructions | Rules met |
+| --- | --- | --- |
+| with media rules (`main`) | sent | 15 of 15 |
+| with media rules (`main`) | none | 14 of 15 |
+| general rules | sent | 40 of 40 (eight conversations) |
+| general rules | none | 12 of 15 |
+
+Without server instructions, the general prompts called the tool with
+`episode_selection=random` but without `any_season=true` in all three conversations,
+so a server that defaults to one season would narrow the request. With the server's
+instructions this never happened. So the rule now depends on the server sending it:
+a media server must state it in its instructions before an installed Listen build
+contains this change. The other four rules held under every condition. The samples are
+small; the comparison shows where each rule comes from, not a reliability rate.

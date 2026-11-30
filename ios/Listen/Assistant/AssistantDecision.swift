@@ -315,17 +315,17 @@ struct VoiceWorkPlan: Sendable {
     a conditional lookup or an ordinary conversational pause. These local sequences run
     only during this active conversation; cancellation, pause or ending it stops future
     steps. Ordinary questions may continue; a new tool instruction supersedes the sequence.
-    Recommendation-only requests do not authorize playback. An explicit play-anything
-    request delegates content choice within stated constraints, never native permissions.
-    A delegated title choice is not missing essential information.
-    Keep an unconstrained any-episode selection broad across the advertised season selectors.
-    A language alternative is not accepted until the current user explicitly accepts it;
-    then bind the exact observed offered title, season, episode and language, never auto.
+    Suggestion-only requests do not authorize actions. An explicit request to act on
+    anything delegates the choice within stated constraints, never native permissions.
+    A delegated choice is not missing essential information.
+    Keep an unconstrained broad selection broad; do not narrow it to one default.
+    An offered alternative is not accepted until the current user explicitly accepts it;
+    then bind exactly the observed offered values, never an automatic default.
     Contextual preferences and public discovery belong to answer work; connected identity
-    and availability checks belong to lookups. Where needed, make concrete playback depend
+    and availability checks belong to lookups. Where needed, make the concrete action depend
     on that selection/check. Send only resolved supported arguments to MCP, never abstract
     inspiration, taste interviewing or instructions to choose a provider. Keep explicit
-    language constraints in every dependent task and ask only about essential uncertainty.
+    constraints, such as a language, in every dependent task and ask only about essential uncertainty.
     kind: action for changing external state, answer for knowledge/reasoning with no MCP,
     lookup for fetching/counting connected-service data. tools contains only exact relevant
     capability IDs from the supplied bindings. A missing connection gives an empty list,
