@@ -1543,6 +1543,29 @@ private actor WorkWireDouble {
         #expect(await wire.calls == 0)
     }
 
+    @Test func retryAfterUnmuteClearsTheOldDraftAndCanBeConfirmed() async throws {
+        var clock = 0.0
+        let (session, _, _, wire) = try setup(now: { clock })
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.heardQuiet(for: 0)
+        session.receive(.init(segmentID: 8, isFinal: false, revision: 1, voice: nil, speaker: .unknown,
+            text: "An unfinished old request", startMs: 1000, endMs: 2000))
+        let boundary = try #require(session.setMicrophoneMuted(true))
+        _ = session.completeMicrophoneMute(.init(outcome: .timedOut), boundary: boundary)
+        session.setMicrophoneMuted(false)
+        #expect(session.unsubmittedInput != nil)
+        session.receive(.init(segmentID: 9, isFinal: true, revision: 1, voice: nil, speaker: .unknown,
+            text: "Use the complete new synthetic request.", startMs: 3000, endMs: 5000))
+        clock += 1
+        session.heardQuiet(for: 1)
+        try await wait { session.pending.count == 1 }
+        #expect(session.unsubmittedInput == nil && session.canConfirmActions)
+        session.decide(session.pending[0], allow: true)
+        for _ in 0..<100 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await wire.calls == 1)
+    }
+
     private func wait(_ condition: @MainActor () -> Bool) async throws {
         for _ in 0..<300 {
             if condition() { return }
