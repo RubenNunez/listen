@@ -1476,6 +1476,25 @@ private actor WorkWireDouble {
         #expect(await wire.calls == 0)
     }
 
+    @Test func anUncertainSingleFollowupWithdrawsTheOlderPendingSelection() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("new_or_unclear", held: true)
+        let (session, _, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Prepare the first synthetic target.")
+        try await wait { session.pending.count == 1 }
+        let original = try #require(session.pending.first)
+        session.submit("Use the second synthetic target.")
+        for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        #expect(session.resolvingFollowup && !session.canConfirmActions)
+        await reviewer.finish()
+        try await wait { !session.resolvingFollowup }
+        #expect(!session.pending.contains { $0.id == original.id })
+        #expect(session.state.operation(original.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        session.decide(original, allow: true)
+        #expect(await wire.calls == 0)
+    }
+
     @Test func failedMuteFinalizationCannotReleaseAnOlderPendingAction() async throws {
         let (session, _, _, wire) = try setup()
         defer { session.stop() }
