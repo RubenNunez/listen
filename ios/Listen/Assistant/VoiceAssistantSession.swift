@@ -1201,7 +1201,10 @@ final class VoiceAssistantSession {
                         withdrawSuperseded([proposer])
                     }
                 }
-                if relation == .supersede || turns.count > 1 { withdrawSuperseded(work) }
+                // Unknown is the conservative replacement path too. Keeping an old
+                // approval card would let a low-confidence correction leave a stale
+                // selection actionable after review has finished.
+                withdrawSuperseded(work)
                 var combined = turn
                 combined.text = turns.map(\.text).joined(separator: "\n")
                 generateRequest(combined, relatedTurns: turns.dropLast().map(\.id))
