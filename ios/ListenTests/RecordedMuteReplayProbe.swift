@@ -140,6 +140,7 @@ import Testing
             let seal = await transport.sealInputBeforeMute()
             let valid = seal.completing(drafts, borrowedPrefix: false) != nil
             let handedOff = boundary.map { session.completeMicrophoneMute(seal, boundary: $0) } ?? false
+            let committedText = session.lastUser
             for _ in 0..<100 where session.thinking { try await Task.sleep(for: .milliseconds(5)) }
             let received = await sink.inputs
             if handedOff { #expect(received.count > receivedBefore, "A sealed turn must reach the actual local model stream") }
@@ -149,8 +150,10 @@ import Testing
                 latestText = messages.last(where: { $0.object?["role"]?.string == "user" })?.object?["text"]?.string
             } else { latestText = nil }
             if handedOff {
-                let expected = try #require(seal.completing(drafts, borrowedPrefix: false)).map(\.text).joined(separator: " ")
-                #expect(latestText == expected, "The sink must receive the entire provider-final request, including its constraints")
+                let finalTail = try #require(seal.completing(drafts, borrowedPrefix: false)).map(\.text).joined(separator: " ")
+                // The turn may also contain preceding, already-finalized sentences.
+                #expect(latestText == committedText && latestText?.hasSuffix(finalTail) == true,
+                        "The sink must receive the full committed turn and its provider-final constraint tail")
             }
             #expect(events.count == before, "No ordinary transcripts may escape while input is muted")
             rows.append(["phase": phase, "source_start_ms": Double(sourceStart) / 16,
