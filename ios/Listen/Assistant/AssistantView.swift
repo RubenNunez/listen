@@ -201,6 +201,21 @@ struct AssistantView: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if let draft = assistant.unsubmittedInput {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(assistant.language == .de ? "Sprachbeitrag noch nicht übergeben" : "Speech not submitted yet")
+                    .font(.subheadline.weight(.semibold))
+                Text(verbatim: draft).font(.subheadline).textSelection(.enabled)
+                Text(assistant.language == .de
+                     ? "Falls der Text stehen bleibt: Mikrofon einschalten und den vollständigen Wunsch erneut sagen."
+                     : "If this remains here, unmute and say the complete request again.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(assistant.language == .de ? "Verwerfen" : "Discard") { assistant.dismissUnsubmittedInput() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(16).background(.quaternary, in: .rect(cornerRadius: 16))
+            .accessibilityIdentifier("assistant.unsubmittedInput")
+        }
         if let problem { Text(problem).foregroundStyle(.orange) }
         if let permissionFailure = assistant.permissionFailure { Text(permissionFailure).foregroundStyle(.orange) }
         if assistant.parallelOpeningUnavailable {
@@ -224,7 +239,7 @@ struct AssistantView: View {
     private func permission(_ request: ConversationOperationRequest) -> some View {
         let bound = assistant.tools.first { $0.capability == request.capability }
         return AssistantActionSheet(request: request, tool: bound?.descriptor, service: bound?.binding?.name,
-            language: assistant.language,
+            language: assistant.language, canConfirm: assistant.canConfirmActions,
             allow: { remember in decide(request, allow: true, remember: remember) },
             deny: { decide(request, allow: false) })
     }
