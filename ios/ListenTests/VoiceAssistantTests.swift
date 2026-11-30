@@ -2385,6 +2385,7 @@ private actor WorkWireDouble {
         #expect(!session.completeMicrophoneMute(.init(outcome: .finalized, throughMs: 1_100, segments: [final]), boundary: token))
         #expect(session.unsubmittedInput == draft.text)
         for _ in 0..<5 { session.setMicrophoneMuted(false); session.setMicrophoneMuted(true) }
+        #expect(session.unsubmittedInput == draft.text, "empty microphone toggles must not silently erase an unsubmitted request")
         session.setMicrophoneMuted(false)
         session.receive(heard(906, "A genuinely new request.", final: true))
         session.setMicrophoneMuted(true)
