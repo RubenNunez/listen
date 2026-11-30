@@ -19,9 +19,18 @@ protocol Transport: AnyObject {
     /// after the recogniser's own long pause.
     func endUtterance()
     func setInputMuted(_ muted: Bool)
+    /// Freeze input immediately and finish only audio supplied before this call.
+    /// Unsupported transports retain the conservative mute/discard behavior.
+    func sealInputBeforeMute() async -> MicrophoneInputSeal
+    func cancelInputSeal()
 }
 
 extension Transport {
     func endUtterance() {}
     func setInputMuted(_ muted: Bool) {}
+    func sealInputBeforeMute() async -> MicrophoneInputSeal {
+        setInputMuted(true)
+        return .init(outcome: .unsupported)
+    }
+    func cancelInputSeal() {}
 }

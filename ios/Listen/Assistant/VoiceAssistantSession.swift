@@ -878,9 +878,27 @@ final class VoiceAssistantSession {
         }
     }
 
-    func setMicrophoneMuted(_ muted: Bool) {
-        guard microphoneMuted != muted else { return }
+    /// A draft is evidence of unfinished input, never an automatically submitted
+    /// command. Keep it visible when a bounded microphone seal cannot finalize it.
+    private(set) var unsubmittedInput: String?
+    @ObservationIgnored private var microphoneSealID: UUID?
+    @ObservationIgnored private var microphoneSealAtTurn: ConversationTurnID?
+
+    func dismissUnsubmittedInput() {
+        unsubmittedInput = nil
+        if microphoneMuted {
+            microphoneSealID = nil
+            turn.removeAll(); turnPrefix = nil; finishing = nil
+        }
+    }
+
+    @discardableResult
+    func setMicrophoneMuted(_ muted: Bool) -> UUID? {
+        guard microphoneMuted != muted else { return nil }
+        microphoneSealID = nil
+        microphoneSealAtTurn = nil
         microphoneMuted = muted
+        if muted { unsubmittedInput = turn.isEmpty ? nil : turnText }
         // Muting closes the person's input. Finished sentences may still be waiting
         // for an acoustic pause, especially in a noisy room: do not silently lose
         // them. Submit a completely finalized turn through the normal turn/permission
@@ -891,12 +909,44 @@ final class VoiceAssistantSession {
             record?("voice_turn_boundary", ["reason": "microphone_muted", "sentences": turn.count])
             endTurn()
         }
+        if muted, active, ready, !paused, turnPrefix == nil, !turn.isEmpty {
+            microphoneSealID = UUID()
+            microphoneSealAtTurn = state.turns.last(where: { $0.status == .committed })?.id
+        }
+        if muted, turn.isEmpty { unsubmittedInput = nil }
         // Keep generation, playback and concrete operation receipts alive.
-        turn.removeAll()
-        turnPrefix = nil
+        // An unfinished turn is frozen until its one-shot seal completes or the
+        // owner unmutes. Ordinary receive/quiet paths remain blocked while muted.
+        if !muted { turn.removeAll(); turnPrefix = nil }
         finishing = nil
         inputSpeaking = false
         hearing = false
+        return microphoneSealID
+    }
+
+    @discardableResult
+    func completeMicrophoneMute(_ result: MicrophoneInputSeal, boundary: UUID) -> Bool {
+        guard microphoneSealID == boundary else { return false }
+        microphoneSealID = nil
+        guard microphoneMuted, active, ready, !paused,
+              microphoneSealAtTurn == state.turns.last(where: { $0.status == .committed })?.id,
+              let finalized = result.completing(turn.map(\.source), borrowedPrefix: turnPrefix != nil) else {
+            record?("voice_turn_boundary", ["reason": "microphone_muted", "state": "input_not_submitted",
+                "outcome": result.outcome.rawValue])
+            return false
+        }
+        for segment in finalized {
+            record?("voice_input", ["state": "sealed_final", "segment_id": String(segment.segmentID),
+                "revision": segment.revision, "start_ms": segment.startMs, "end_ms": segment.endMs,
+                "characters": segment.text.count])
+            gather(segment)
+        }
+        guard !turn.isEmpty, turnPrefix == nil, turn.allSatisfy(\.isFinal) else { return false }
+        unsubmittedInput = nil
+        record?("voice_turn_boundary", ["reason": "microphone_sealed", "state": "finalized",
+            "sentences": turn.count, "captured_through_ms": result.throughMs])
+        endTurn()
+        return true
     }
 
     func setPaused(_ paused: Bool) {

@@ -79,17 +79,40 @@ final class SessionModel {
     private(set) var microphoneOn = UserDefaults.standard.bool(forKey: "microphoneOn")
     private(set) var microphoneDenied = false
     private(set) var conversationMicrophoneMuted = false
+    @ObservationIgnored private var microphoneMuteEpoch = 0
+    @ObservationIgnored private var microphoneSealTask: Task<Void, Never>?
 
     func setConversationMicrophoneMuted(_ muted: Bool) {
         guard conversationMicrophoneMuted != muted else { return }
+        microphoneMuteEpoch += 1
+        microphoneSealTask?.cancel(); microphoneSealTask = nil
         // Close ingestion first. Queued callbacks cannot become turns or recordings.
-        if muted { conversationMicrophoneMuted = true; transport.setInputMuted(true) }
+        if muted { conversationMicrophoneMuted = true }
         do {
             try capture.setMuted(muted)
             conversationMicrophoneMuted = muted
             if !muted { transport.setInputMuted(false) }
-            assistant?.setMicrophoneMuted(muted)
+            let sealID = assistant?.setMicrophoneMuted(muted)
             spoken?.setMicrophoneMuted(muted)
+            if muted {
+                if let assistant, let sealID {
+                    let epoch = microphoneMuteEpoch, boundTransport = transport
+                    microphoneSealTask = Task { [weak self, weak assistant] in
+                        guard !Task.isCancelled, let self, self.microphoneMuteEpoch == epoch,
+                              self.conversationMicrophoneMuted else { return }
+                        let result = await boundTransport.sealInputBeforeMute()
+                        guard !Task.isCancelled, let assistant,
+                              self.microphoneMuteEpoch == epoch, self.conversationMicrophoneMuted,
+                              self.assistant === assistant, self.core.phase == .listening else { return }
+                        let submitted = assistant.completeMicrophoneMute(result, boundary: sealID)
+                        self.recorder?.log("voice_input_seal", ["state": result.outcome.rawValue,
+                            "captured_through_ms": result.throughMs, "final_segments": result.segments.count,
+                            "analyzer_through_ms": result.analyzerThroughMs,
+                            "handed_off": submitted])
+                        if submitted { for segment in result.segments { self.recorder?.log(.transcript(segment)) } }
+                    }
+                } else { transport.setInputMuted(true) }
+            }
             conversationActivity.reset(); quietSeconds = 0; buffered.removeAll()
             level = 0; waveform = [Float](repeating: 0, count: Waveform.points)
             recorder?.setMicrophoneMuted(muted)
@@ -455,6 +478,7 @@ final class SessionModel {
                     self?.spoken?.setPaused(false)
                 }
                 if case .transcript(let segment) = envelope.event, let self {
+                    self.assistant?.dismissUnsubmittedInput()
                     let supported = !self.capture.voiceProcessingActive
                         || (self.transport as? LocalTransport)?.hasSpeech(segment) != false
                     self.assistant?.receive(segment, hasAcousticSupport: supported)
@@ -885,6 +909,14 @@ final class SessionModel {
     }
 
     func send(_ input: SessionCore.Input) {
+        switch input {
+        case .pause, .leftForeground, .audioInterrupted, .stop, .done:
+            microphoneMuteEpoch += 1
+            microphoneSealTask?.cancel(); microphoneSealTask = nil
+            // Cancel a pending finalizer without reopening the microphone.
+            transport.cancelInputSeal()
+        default: break
+        }
         switch input {
         case .pause, .leftForeground, .audioInterrupted: assistant?.setPaused(true); spoken?.setPaused(true)
         case .stop: assistant?.stop(); spoken?.stop()

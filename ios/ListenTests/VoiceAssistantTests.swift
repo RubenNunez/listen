@@ -2304,6 +2304,97 @@ private actor WorkWireDouble {
         #expect(session.lastUser == "Explain the example")
     }
 
+    @Test func aFrozenMuteDraftCommitsOnlyItsCompleteProviderFinalOnce() async throws {
+        let (session, model, _, wire) = try setup(withTools: false)
+        defer { session.stop() }
+        await model.configure(output: "A synthetic reply.", suspended: true)
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.heardQuiet(for: 0)
+        let text = "Explain the difference between the two synthetic scheduling strategies, keep the second constraint, and give a short example."
+        let draft = TranscriptSegment(segmentID: 901, isFinal: false, revision: 1, voice: nil,
+            speaker: .unknown, text: text, startMs: 0, endMs: 6_000)
+        session.receive(draft)
+        let token = try #require(session.setMicrophoneMuted(true))
+        #expect(session.unsubmittedInput == text && session.modelRequests == 0)
+        var final = draft; final.isFinal = true; final.revision = 2
+        session.receive(final) // An ordinary late callback is still blocked.
+        #expect(session.modelRequests == 0)
+        let result = MicrophoneInputSeal(outcome: .finalized, throughMs: 6_100, segments: [final])
+        #expect(session.completeMicrophoneMute(result, boundary: token))
+        try await wait { session.modelRequests == 1 }
+        #expect(session.lastUser == text && session.unsubmittedInput == nil && session.microphoneMuted)
+        #expect(!session.completeMicrophoneMute(result, boundary: token))
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func anUnfinishedMuteConstraintRemainsVisibleAndCannotBeTruncatedIntoAnAction() async throws {
+        let (session, model, _, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.heardQuiet(for: 0)
+        session.receive(.init(segmentID: 902, isFinal: true, revision: 1, voice: nil, speaker: .unknown,
+            text: "Turn off all the synthetic lamps.", startMs: 0, endMs: 1_000))
+        let constraint = TranscriptSegment(segmentID: 903, isFinal: false, revision: 1, voice: nil,
+            speaker: .unknown, text: "No, only in the demo room", startMs: 1_000, endMs: 2_000)
+        session.receive(constraint)
+        let token = try #require(session.setMicrophoneMuted(true))
+        #expect(!session.completeMicrophoneMute(.init(outcome: .finalized, throughMs: 2_100), boundary: token))
+        #expect(session.unsubmittedInput?.contains(constraint.text) == true)
+        session.setMicrophoneMuted(false)
+        session.heardQuiet(for: 10)
+        #expect(await model.inputs.isEmpty && session.pending.isEmpty)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func muteSealIsInvalidAfterUnmuteStopOrANewerTypedRequest() async throws {
+        for invalidation in ["unmute", "stop", "new request", "dismiss draft"] {
+            let (session, model, _, _) = try setup(withTools: false)
+            defer { session.stop() }
+            await model.configure(output: "A synthetic reply.", suspended: true)
+            try await wait { session.ready }
+            session.setDuplexListening(true)
+            session.heardQuiet(for: 0)
+            let draft = TranscriptSegment(segmentID: 904, isFinal: false, revision: 1, voice: nil,
+                speaker: .unknown, text: "An older synthetic request.", startMs: 0, endMs: 1_000)
+            session.receive(draft)
+            let token = try #require(session.setMicrophoneMuted(true))
+            var final = draft; final.isFinal = true; final.revision = 2
+            if invalidation == "unmute" { session.setMicrophoneMuted(false) }
+            else if invalidation == "stop" { session.stop() }
+            else if invalidation == "dismiss draft" { session.dismissUnsubmittedInput() }
+            else { session.submit("A newer typed request.") }
+            #expect(!session.completeMicrophoneMute(.init(outcome: .finalized, throughMs: 1_100, segments: [final]), boundary: token))
+            if invalidation == "new request" { try await wait { session.modelRequests == 1 } }
+            else { #expect(await model.inputs.isEmpty) }
+        }
+    }
+
+    @Test func aTimedOutMuteSealIsOneShotAndRepeatedTogglesKeepFreshInput() async throws {
+        let (session, model, _, _) = try setup(withTools: false)
+        defer { session.stop() }
+        await model.configure(output: "A synthetic reply.", suspended: true)
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.heardQuiet(for: 0)
+        let draft = TranscriptSegment(segmentID: 905, isFinal: false, revision: 1, voice: nil,
+            speaker: .unknown, text: "An unfinished synthetic request", startMs: 0, endMs: 1_000)
+        session.receive(draft)
+        let token = try #require(session.setMicrophoneMuted(true))
+        #expect(session.setMicrophoneMuted(true) == nil)
+        #expect(!session.completeMicrophoneMute(.init(outcome: .timedOut), boundary: token))
+        var final = draft; final.isFinal = true; final.revision = 2
+        #expect(!session.completeMicrophoneMute(.init(outcome: .finalized, throughMs: 1_100, segments: [final]), boundary: token))
+        #expect(session.unsubmittedInput == draft.text)
+        for _ in 0..<5 { session.setMicrophoneMuted(false); session.setMicrophoneMuted(true) }
+        session.setMicrophoneMuted(false)
+        session.receive(heard(906, "A genuinely new request.", final: true))
+        session.setMicrophoneMuted(true)
+        try await wait { session.modelRequests == 1 }
+        #expect(session.lastUser == "A genuinely new request.")
+    }
+
     @Test func identicalPendingPermissionIsShownOnceAndDispatchesOnce() async throws {
         let (session, _, _, wire) = try setup()
         defer { session.stop() }
