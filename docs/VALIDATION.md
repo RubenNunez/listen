@@ -487,3 +487,46 @@ instructions this never happened. So the rule now depends on the server sending 
 a media server must state it in its instructions before an installed Listen build
 contains this change. The other four rules held under every condition. The samples are
 small; the comparison shows where each rule comes from, not a reliability rate.
+
+### Pending work, incidental speech and native confirmation (1 December 2026)
+
+This follow-up is implementation work authorized after the recording review; device
+acceptance is still pending. `VoiceFollowup` distinguishes a confidently non-directive
+interjection (`incidental`) from a new or uncertain request. The full classification
+still needs confidence and selected probability of at least 0.9. Unknown output,
+missing probabilities, provider failure, multiple unresolved turns, stops and negative
+constraints retain the conservative replacement path. There is no ASR word blacklist,
+speaker attribution, timer reduction or automatic grant. Classifier correctness has
+not been measured against real audio for this change.
+
+A whole acknowledgement while exactly one native confirmation is open keeps that
+same card, without asking a model or calling the tool. It cannot approve it, change
+its arguments, erase a previous unresolved correction or grant standing access. The
+acknowledgement is linked to the original request so a later same-audio ASR correction
+still withdraws unsent work. Longer utterances go through normal follow-up handling.
+
+An exactly matching capability and typed arguments link to the existing operation
+only while it is `dispatched`. A second proposal is withdrawn before another card or
+executor call, including when a standing grant exists. The original operation keeps
+its identity and actual result; the normal tool-wait status continues to represent
+running work. Changed arguments, completed/failed operations and `outcomeUnknown`
+are not treated as an in-flight match. A coalesced worker does not release dependent
+steps as though a new action had succeeded. This does not repair the separate late
+receipt/audio-delivery problem.
+
+Limitation: two intentional overlapping operations with identical arguments are
+also coalesced, including relative/non-idempotent actions. The user must await the
+first result before requesting that same action again. Matching arguments are not a
+claim of idempotency, success or permission to retry an unknown outcome.
+
+Portable checks use the exact production helper/parser sources and exact extracted
+Foundation value declarations. The new incidental-contract regression fails against
+the previous parser and passes after the change. Fourteen Foundation checks pass,
+including the unchanged gateway tests for forged grants, exact-argument approval,
+route loss and no automatic retry. These are correctness checks, not latency or
+accuracy benchmarks. Seven synthetic native session regressions cover the original
+command, native card/ASR revisions, unresolved corrections, in-flight linking under
+per-use/standing grants, changed arguments and dependent workers. They are written
+but have not been run as part of this source-only handoff. Native SDK/session tests
+and real classifier/device acceptance remain gates before release. No recording,
+private server configuration or transcript is included in the test fixtures.
