@@ -18,6 +18,10 @@ import Testing
             ("Gummi.", ["Gib Gas, gib Gummi."], .keep),
             ("Zack.", ["Jetzt aber zack, zack."], .keep),
             ("Chop.", ["Chop chop, please."], .keep),
+            ("Hurra!", [], .keep), // Encouragement is keep, not incidental.
+            ("Da zwitschert gerade ein Vogel.", [], .incidental),
+            ("Die zweite Option.", [], .supersede),
+            ("Nicht diese.", [], .supersede),
             ("Ich meine die Serie Gummibärenbande.", ["Gib Gas, gib Gummi."], .supersede),
             ("Wo bleibt das?", [], .keep),
             ("Nimm stattdessen die andere Option.", [], .supersede),
