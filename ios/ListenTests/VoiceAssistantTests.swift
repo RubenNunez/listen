@@ -1057,7 +1057,9 @@ private actor WorkWireDouble {
         await planner.configure(tier: "astra", hint: true)
         session.submit("Welche Risiken gibt es?")
         try await wait { !session.thinking }
-        #expect(await answer.models == ["synthetic-sol", "synthetic-astra"])
+        // The unchanged request starts alongside routing (#56); a deeper decision replaces it.
+        #expect(await answer.models == ["synthetic-sol", "synthetic-sol", "synthetic-astra"])
+        #expect(events.filter { $0.0 == "voice_route" && $0.1["state"] as? String == "main_request_replaced" }.count == 1)
         #expect(await answer.inputs.last?.contains("untrusted_speculative_preparation") == true)
         #expect(await answer.inputs.last?.contains("Nebenläufigkeit") == true)
         await planner.configure(tier: "luna")

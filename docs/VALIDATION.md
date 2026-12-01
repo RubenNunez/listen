@@ -530,3 +530,57 @@ per-use/standing grants, changed arguments and dependent workers. They are writt
 but have not been run as part of this source-only handoff. Native SDK/session tests
 and real classifier/device acceptance remain gates before release. No recording,
 private server configuration or transcript is included in the test fixtures.
+
+## Routing alongside the answer (#56)
+
+With adaptive routing on, every voice turn used to wait for the routing reviewer (JEV)
+before the main model started. The owner's local recordings were checked first; only
+aggregates are given here, no utterance, audio or provider response.
+
+- **Event logs, 646 routed turns in 34 recordings.** The JEV reply took 0.19 s (median,
+  at most 0.45 s). Routing decisions were recomputed from the recorded replies with the
+  same rules as `VoiceTaskPlan`. Builds 63–67 left the main request unchanged in 118 of
+  131 turns (90 %), builds 50–62 in 75 % and earlier builds in 32 %. When it changed in
+  builds 63–67, web search was withheld in 12 of 13 turns.
+- **Replay, Luna against Sol.** 60 recorded main requests (exact instructions and input)
+  went to `gpt-6-luna` and `gpt-6.2-sol` in alternating order, without web search. Luna's
+  first text came earlier in 52 of 60 (median 1.32 s against 1.91 s). Its tool decisions
+  differed, though:
+  - Of the 25 requests where either model proposed a call, only 6 were identical.
+  - In 8 requests Luna proposed an action where Sol asked or answered instead.
+  - One Luna reply was unreadable.
+
+  More Luna is therefore not a free speed gain, and the thresholds stay unchanged.
+- **Replay, Sol with and without web search.** The same 60 requests went to `gpt-6.2-sol`
+  and `gpt-6.2-sol+web.quick`.
+  - In the 50 requests where the web variant did not search, its first text still came
+    0.36 s later (median; later in 37 of 50).
+  - In the 10 requests where it searched, the first text came 3.7 s later.
+
+  So withholding web search that a turn does not need saves more than routing costs. Today
+  routing withholds it only at a confidence of at least 0.95. Whether it should do so more
+  often is a quality question, left to #56.
+
+Since then, a turn starts the request routing would leave unchanged at once (`VoiceHeadStart`).
+- If routing keeps that request, the answer continues and arrives earlier by the time
+  routing took.
+- If routing changes it, the early request is cancelled and the changed one starts as
+  before. Nothing is patched, and a cancelled request's text is never read. Both requests
+  come from one builder (`mainRequest`) and are compared exactly.
+- An early start happens only when all of these hold:
+  - the previous routing decision kept its request, because decisions come in runs;
+  - a routing reply has completed in this session, and its cost still leaves budget;
+  - the request limit has room for routing plus a replacement.
+
+  In the recorded sequences of builds 63–67, this rule keeps 106 of the 113 possible early
+  starts and cuts cancelled ones from 13 to 8. In the Luna-heavy builds before 50, it cuts
+  them from 102 to 21.
+
+Measured with real models on typed synthetic German turns, with no tools and a silent
+speaker:
+- A kept request started 0.13–0.21 s before routing replied.
+- In a session where JEV chose Luna for 6 of 8 simple questions, the rule allowed one
+  replaced early start; without it there were five.
+
+What changed is when Sol starts, so the saving is the routing wait on turns that keep
+their request. Audible latency on the phone was not measured.

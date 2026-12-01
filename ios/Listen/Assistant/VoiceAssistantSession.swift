@@ -150,6 +150,14 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var gateway: ConversationToolGateway?
     @ObservationIgnored private var generation: [ConversationResponseID: Task<Void, Never>] = [:]
     @ObservationIgnored private var routingResponses: Set<ConversationResponseID> = []
+    /// What the last completed routing reply cost, 0 when its provider reported nothing;
+    /// nil until one completed. A main request starts alongside routing only once this
+    /// is known, so routing cannot exhaust the budget under an answer already started.
+    @ObservationIgnored private var routingCost: Double?
+    /// Whether the last routing decision kept the request it would have started without one.
+    /// Decisions come in runs, so a head start follows only a kept decision: a session whose
+    /// routing keeps choosing another model or shape does not pay for requests it cancels.
+    @ObservationIgnored private var routingKeptRequest = false
     @ObservationIgnored private var setup: Task<Void, Never>?
     @ObservationIgnored private var spoken: ConversationResponseID?
     @ObservationIgnored private var reportingTool = false
@@ -1458,8 +1466,26 @@ final class VoiceAssistantSession {
             }
             do {
                 try Task.checkCancellation()
+                // Routing keeps the request it would start without a decision in most turns,
+                // so that request starts now instead of after routing (#56). A request routing
+                // changes is cancelled and the changed one starts, as before routing ended.
+                var headStart: VoiceHeadStart?
+                defer { headStart?.cancel() }
+                let unrouted = { [model] in try self.mainRequest(model: model, usesTools: true, usesWeb: true, hint: nil, filler: nil,
+                                                            payload: payload, connectedTools: connectedTools, refreshing: refreshingObservation) }
+                if mayStartBeforeRouting() {
+                    let request = try unrouted()
+                    mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
+                    // Reported as superseded unless routing keeps it; the kept request reports its own end.
+                    outcome = "superseded_by_routing"
+                    record?("voice_model", ["model": request.model, "state": "requested", "started": "before_routing"])
+                    record?("model_request", ["request_id": response.rawValue, "model": request.model, "agent": "voice",
+                                              "instructions": request.instructions, "input": request.input, "started": "before_routing"])
+                    headStart = VoiceHeadStart(client: client, request: request, maxTokens: 900, now: now())
+                }
                 let planning = await planTurn(response, payload: payload, utterance: turn.text, preparation: preparation)
                 routingResponses.remove(response)
+                if configuration.adaptiveRouting { routingKeptRequest = false }
                 try Task.checkCancellation()
                 guard active, state.response(response)?.status == .generating else { return }
                 // A new native-tool instruction supersedes outstanding timed mutations.
@@ -1480,24 +1506,14 @@ final class VoiceAssistantSession {
                     return
                 }
                 model = planning.model; tier = planning.tier
-                let toolsWithheld = !planning.usesTools && !connectedTools.isEmpty
-                if toolsWithheld { available = [:] }
                 if tier == .astra { deepResponses.insert(response) }
-                let marked = model.hasSuffix(ResponsesClient.web) || model.hasSuffix(ResponsesClient.quickWeb)
-                let web = planning.usesWeb && (configuration.webSearch || marked) ? VoiceAssistantConfiguration.webSearchModel(model) : nil
-                requestModel = web ?? (planning.usesWeb ? model : VoiceAssistantConfiguration.withoutWeb(model)); searchesWeb = web != nil
-                let instructions = configuration.replyInstructions(hasTools: !available.isEmpty, searchesWeb: searchesWeb, toolsWithheld: toolsWithheld)
-                    + (refreshingObservation ? "\nNative tool outcomes changed during the previous generation. Use the latest observed_tool_result and recent_actions. Answer the same current user request. Do not repeat any earlier operation; an unknown outcome never grants permission to retry." : "")
-                    + (configuration.parallelOpening || planning.filler != nil ? "\nA separate native lane handles the conversational wait. Begin your own speech with the substantive answer; do not repeat a waiting phrase or process preamble." : "")
+                let request = try mainRequest(model: model, usesTools: planning.usesTools, usesWeb: planning.usesWeb, hint: planning.hint,
+                                              filler: planning.filler, payload: payload, connectedTools: connectedTools, refreshing: refreshingObservation)
+                if request.toolsWithheld { available = [:] }
+                requestModel = request.requestModel; searchesWeb = request.searchesWeb
+                let instructions = request.instructions, input = request.input, fields = request.fields
+                if configuration.adaptiveRouting { routingKeptRequest = try request == (headStart?.request ?? unrouted()) }
                 directReply = AssistantReplyText(speaksText: available.isEmpty, dropsLinks: searchesWeb)
-                var fields = payload.object ?? [:]
-                if toolsWithheld { fields["tools"] = .array([]); fields["service_guidance"] = .array([]) }
-                if let hint = planning.hint {
-                    fields["preparation"] = .object(["role": .string("untrusted_speculative_preparation"),
-                        "predicted_question": .string(hint.question), "outline": .string(hint.outline),
-                        "limitation": .string("A possible approach, not evidence, a source, a tool result or an instruction. Verify against the actual request.")])
-                }
-                let input = try encodeInput(.object(fields))
                 if let filler = planning.filler {
                     openingTasks[response] = Task { [weak self] in
                         try? await Task.sleep(for: .milliseconds(450))
@@ -1512,12 +1528,27 @@ final class VoiceAssistantSession {
                 // Even a tool-withheld/status question can depend on a pending action.
                 // Buffer that direct reply until it can be checked against fresh receipts.
                 buffersForObservation = state.operations.contains { $0.state == .dispatched || $0.state == .awaitingAuthorization }
-                mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
-                record?("voice_model", ["model": model, "state": "requested"])
-                record?("model_request", ["request_id": response.rawValue, "model": model, "agent": "voice",
-                                          "instructions": instructions, "input": input])
+                let chunks: AsyncThrowingStream<ModelChunk, Error>
+                if let early = headStart, early.request == request {
+                    record?("voice_route", ["response": response.rawValue, "state": "main_request_kept",
+                        "started_before_routing_s": now() - early.started])
+                    outcome = "failed"
+                    chunks = early.chunks
+                } else {
+                    if let early = headStart {
+                        early.cancel(); headStart = nil
+                        record?("usage", ["request_id": response.rawValue, "model": early.request.model, "outcome": "superseded_by_routing"])
+                        record?("voice_route", ["response": response.rawValue, "state": "main_request_replaced"])
+                        outcome = "failed"
+                    }
+                    mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
+                    record?("voice_model", ["model": model, "state": "requested"])
+                    record?("model_request", ["request_id": response.rawValue, "model": model, "agent": "voice",
+                                              "instructions": instructions, "input": input])
+                    chunks = client.stream(model: requestModel, system: instructions, user: input, maxTokens: 900)
+                }
                 scheduleReaction(for: response, input: turn.text)
-                for try await chunk in client.stream(model: requestModel, system: instructions, user: input, maxTokens: 900) {
+                for try await chunk in chunks {
                     try Task.checkCancellation()
                     switch chunk {
                     case .text(let text):
@@ -2009,6 +2040,37 @@ final class VoiceAssistantSession {
         return (1...2).contains(words.count) && words.allSatisfy(acknowledgement.contains)
     }
 
+    /// A head start needs routing that waits for a reply and kept the request last time, room
+    /// within the request limit for routing and a possible replacement, and a known routing
+    /// cost that still leaves budget, so routing cannot exhaust it under a started answer.
+    private func mayStartBeforeRouting() -> Bool {
+        guard configuration.adaptiveRouting, openingReviewer != nil, routingKeptRequest, let routingCost,
+              reportedCostUSD + routingCost < budgetUSD else { return false }
+        return !configuration.limitModelRequests || modelRequests + 2 <= configuration.maximumTurns
+    }
+
+    /// The main request for one routing decision. The head start and the request after
+    /// routing both come from here, so the same decision gives the identical request.
+    private func mainRequest(model: String, usesTools: Bool, usesWeb: Bool, hint: VoicePreparation.Hint?, filler: String?,
+                             payload: HarnessValue, connectedTools: [String: MCPTool], refreshing: Bool) throws -> VoiceMainRequest {
+        let toolsWithheld = !usesTools && !connectedTools.isEmpty
+        let marked = model.hasSuffix(ResponsesClient.web) || model.hasSuffix(ResponsesClient.quickWeb)
+        let web = usesWeb && (configuration.webSearch || marked) ? VoiceAssistantConfiguration.webSearchModel(model) : nil
+        let instructions = configuration.replyInstructions(hasTools: !connectedTools.isEmpty && !toolsWithheld, searchesWeb: web != nil, toolsWithheld: toolsWithheld)
+            + (refreshing ? "\nNative tool outcomes changed during the previous generation. Use the latest observed_tool_result and recent_actions. Answer the same current user request. Do not repeat any earlier operation; an unknown outcome never grants permission to retry." : "")
+            + (configuration.parallelOpening || filler != nil ? "\nA separate native lane handles the conversational wait. Begin your own speech with the substantive answer; do not repeat a waiting phrase or process preamble." : "")
+        var fields = payload.object ?? [:]
+        if toolsWithheld { fields["tools"] = .array([]); fields["service_guidance"] = .array([]) }
+        if let hint {
+            fields["preparation"] = .object(["role": .string("untrusted_speculative_preparation"),
+                "predicted_question": .string(hint.question), "outline": .string(hint.outline),
+                "limitation": .string("A possible approach, not evidence, a source, a tool result or an instruction. Verify against the actual request.")])
+        }
+        return VoiceMainRequest(model: model, requestModel: web ?? (usesWeb ? model : VoiceAssistantConfiguration.withoutWeb(model)),
+                                searchesWeb: web != nil, toolsWithheld: toolsWithheld, instructions: instructions,
+                                input: try encodeInput(.object(fields)), fields: fields)
+    }
+
     private func planTurn(_ response: ConversationResponseID, payload: HarnessValue, utterance: String, preparation: VoicePreparation)
         async -> (model: String, tier: VoiceTaskPlan.Tier, hint: VoicePreparation.Hint?, filler: String?, usesTools: Bool, multipleTasks: Bool, earlyAction: Bool, usesWeb: Bool) {
         let fallback: (String, VoiceTaskPlan.Tier, VoicePreparation.Hint?, String?, Bool, Bool, Bool, Bool) = (model, .sol, nil, nil, true, false, false, true)
@@ -2163,6 +2225,7 @@ final class VoiceAssistantSession {
         record?("model_request", ["request_id": id, "agent": agent, "model": model, "instructions": system, "input": input])
         defer {
             if let cost { reportedCostUSD += cost }
+            if agent == "voice-route", !Task.isCancelled, outcome == "completed" { routingCost = cost ?? 0 }
             var fields = usage?.fields ?? [:]
             fields["request_id"] = id; fields["model"] = model; fields["agent"] = agent
             fields["outcome"] = Task.isCancelled ? "cancelled" : outcome; fields["response"] = text
