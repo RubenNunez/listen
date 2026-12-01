@@ -3918,22 +3918,30 @@ extension VoiceAssistantSessions {
         defer { session.stop() }
         var events: [(String, [String: Any])] = []
         session.record = { events.append(($0, $1)) }
-        await model.setPlan("""
-        ["action","sol","Read the synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
-        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[{"tool":"home.light","arguments":{"color":"red"}}]]
-        """)
+        let firstPlan = """
+        ["lookup","sol","Read the synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
+        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[]]
+        """
+        let descriptors = Dictionary(uniqueKeysWithValues: session.tools.map { ($0.capability.rawValue, $0.descriptor) })
+        let parsedFirst = try VoiceWorkPlan.read(firstPlan, tools: Set(descriptors.keys), descriptors: descriptors)
+        try #require(parsedFirst.tasks.first?.kind == .lookup && parsedFirst.tasks.last?.calls.isEmpty == true)
+        await model.setPlan(firstPlan)
         session.submit("Read the synthetic counter.")
         try await until { await wire.lookupWaiting }
         let original = try #require(session.state.operations.first { $0.state == .dispatched })
-        await model.setPlan("""
-        ["action","sol","Read the same synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
-        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[{"tool":"home.light","arguments":{"color":"red"}}]]
-        """)
+        let repeatedPlan = """
+        ["lookup","sol","Read the same synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
+        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[]]
+        """
+        let parsedRepeated = try VoiceWorkPlan.read(repeatedPlan, tools: Set(descriptors.keys), descriptors: descriptors)
+        try #require(parsedRepeated.tasks.last?.after == ["t1"] && parsedRepeated.tasks.last?.calls.isEmpty == true)
+        await model.setPlan(repeatedPlan)
         session.submit("Read the same synthetic counter, then set the synthetic lamp red.")
         try await until { events.contains { $0.1["state"] as? String == "coalesced_in_flight" } }
         try await until { !session.thinking }
         #expect(session.pending.isEmpty && session.waitingForTools)
         #expect(await wire.lookupCalls == 1)
+        #expect(events.contains { $0.0 == "voice_task" && $0.1["task_id"] as? String == "t2" && $0.1["state"] as? String == "blocked" })
         #expect(await wire.lightCalls == 0, "a linked in-flight operation is not a new confirmed predecessor")
         #expect(events.contains { $0.0 == "voice_reply" && ($0.1["text"] as? String)?.contains("already sent") == true })
         await wire.finishLookup()
