@@ -155,6 +155,7 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var reportingTool = false
     @ObservationIgnored private var observedToolVersion = 0
     @ObservationIgnored private var coalescedOperations: Set<ConversationOperationID> = []
+    @ObservationIgnored private var coalescedRunningOperations: [ConversationOperationID: ConversationOperationID] = [:]
     @ObservationIgnored private var waitingToolReports: [(text: String, detail: String?, request: ConversationOperationRequest?)] = []
     @ObservationIgnored private var settlingTask: Task<Void, Never>?
     @ObservationIgnored private let modelTimeout: Duration
@@ -1058,10 +1059,13 @@ final class VoiceAssistantSession {
                 if spoken == id { speaker.stop(); spoken = nil; speaking = false; audible = false; voiceFlowing = false }
             case .requestAuthorization(let request):
                 guard let gateway else { continue }
+                if coalesceInFlight(request) { continue }
                 Task {
                     let authorization = await gateway.authorize(request)
                     guard active else { return }
                     guard let operation = state.operation(request.id), operation.state == .proposed || operation.state == .awaitingAuthorization else { return }
+                    // A sibling authorization may have dispatched while this task waited.
+                    if coalesceInFlight(request) { return }
                     if authorization == .awaitingOwner {
                         if pending.contains(where: { $0.capability == request.capability && $0.arguments == request.arguments }) {
                             coalescedOperations.insert(request.id)
@@ -1120,6 +1124,29 @@ final class VoiceAssistantSession {
                 } else { say(text, toolDetail: detail, toolReport: true, origin: request) }
             case .beginCapture, .endCapture, .enqueueAudio: break // Shared SessionModel owns the audio lifecycle.
             }
+        }
+    }
+
+    /// The original keeps its own grant, running executor and eventual receipt.
+    /// Only a not-yet-sent duplicate is withdrawn; no successful outcome is inferred.
+    private func coalesceInFlight(_ request: ConversationOperationRequest) -> Bool {
+        guard let existing = VoiceOperationContinuity.inFlight(matching: request, operations: state.operations) else { return false }
+        coalescedOperations.insert(request.id)
+        if scheduledOperations.contains(request.id) { coalescedRunningOperations[request.id] = existing }
+        record?("voice_operation", ["id": request.id.rawValue, "state": "coalesced_in_flight",
+            "existing_operation": existing.rawValue, "capability": request.capability.rawValue])
+        history.append(.object(["role": .string("observed_operation_state"),
+            "operation_id": .string(existing.rawValue), "capability": .string(request.capability.rawValue),
+            "text": .string("The identical operation is already dispatched and still awaiting its result. No second action or new confirmation was sent. This is not a completion receipt.")]))
+        send(.operationWithdrawn(operation: request.id))
+        return true
+    }
+
+    private func rememberKeptFollowups(_ turns: [ConversationTurn], work: Set<ConversationResponseID>) {
+        for followup in turns { keptFollowupParents[followup.id] = work }
+        if keptFollowupParents.count > 64 {
+            let recent = Set(state.turns.suffix(64).map(\.id))
+            keptFollowupParents = keptFollowupParents.filter { recent.contains($0.key) }
         }
     }
 
@@ -1183,14 +1210,12 @@ final class VoiceAssistantSession {
             resolvingFollowup = false
             thinking = !generation.isEmpty
             record?("voice_followup", ["state": relation.rawValue, "turn": turn.id.rawValue])
-            if relation == .keep {
-                for followup in turns { keptFollowupParents[followup.id] = work }
-                if keptFollowupParents.count > 64 {
-                    let recent = Set(state.turns.suffix(64).map(\.id))
-                    keptFollowupParents = keptFollowupParents.filter { recent.contains($0.key) }
-                }
+            if relation.preservesWork {
+                rememberKeptFollowups(turns, work: work)
                 history.append(.object(["role": .string("observed_followup_relation"),
-                    "text": .string("The follow-up only asks about the same unchanged work. Its original request remains active; no new permission or retry was granted.")]))
+                    "text": .string(relation == .incidental
+                        ? "The follow-up was classified as a non-directive interjection, not a new request. The complete original request remains active; no new permission or retry was granted."
+                        : "The follow-up only asks about the same unchanged work. Its original request remains active; no new permission or retry was granted.")]))
                 for event in held { send(event) }
             } else {
                 // A grant held for a possibly changed request cannot escape through a late
@@ -1244,6 +1269,19 @@ final class VoiceAssistantSession {
             history.append(.object(["role": .string("user"), "text": .string(turn.text), "turn_id": .string(turn.id.rawValue)]))
             let work = followupWork.union(state.responses.filter { $0.status == .generating }.map(\.id))
                 .union(state.operations.filter { !$0.state.isFinal }.compactMap { $0.request.proposedBy })
+            // An acknowledgement is not an authorization event. Keep the exact native
+            // card rather than cancelling it and asking for the same approval again.
+            // Never discard an earlier unresolved correction/batch in favour of a yes.
+            if !resolvingFollowup, followupTurns.isEmpty, pending.count == 1,
+               let request = pending.first, state.operation(request.id)?.state == .awaitingAuthorization,
+               let proposer = request.proposedBy, VoiceFollowup.isApprovalAcknowledgement(turn.text) {
+                rememberKeptFollowups([turn], work: [proposer])
+                record?("voice_followup", ["state": "kept_native_confirmation", "turn": turn.id.rawValue,
+                    "operation": request.id.rawValue])
+                history.append(.object(["role": .string("observed_followup_relation"),
+                    "text": .string("The acknowledgement left the same native confirmation card open. No action was authorized; only the native confirmation control can approve that proposal.")]))
+                return
+            }
             if configuration.adaptiveRouting, let reviewer = openingReviewer, !work.isEmpty,
                VoiceFollowup.mayPreserve(turn.text), followupTurns.count < 8 {
                 relateFollowup(turn, work: work, reviewer: reviewer)
@@ -1880,6 +1918,7 @@ final class VoiceAssistantSession {
                     guard available[call.tool] != nil, !attempted.contains(call) else { throw MCPFailure.invalidResponse }
                     attempted.append(call)
                     let id = ConversationOperationID("\(root.rawValue).\(work.id).\(round).\(index)")
+                    defer { coalescedRunningOperations.removeValue(forKey: id) }
                     scheduledOperations.insert(id)
                     // Keep the association until the observation arrives, even if this
                     // worker is cancelled while the external request is in flight.
@@ -1891,6 +1930,13 @@ final class VoiceAssistantSession {
                     }
                     try Task.checkCancellation()
                     guard active, state.response(root)?.status == .generating, let result = state.operation(id)?.state else { throw CancellationError() }
+                    if coalescedRunningOperations[id] != nil {
+                        // This worker did not perform another action and cannot release
+                        // dependent steps. The original still delivers its own receipt.
+                        return .init(id: work.id, text: localized(
+                            "The same request was already sent. No additional action was started. Check the original operation's result.",
+                            "Der gleiche Auftrag wurde bereits gesendet. Es wurde keine weitere Aktion gestartet. Maßgeblich ist das Ergebnis des ursprünglichen Auftrags."), succeeded: false)
+                    }
                     let feedback = AssistantToolFeedback.speech(for: result, language: topic.language) ?? localized("No confirmed tool result is available.", "Es liegt kein bestätigtes Werkzeugergebnis vor.")
                     let detail: String
                     if case .succeeded(let observed) = result { detail = String(observed.prefix(8000)) }

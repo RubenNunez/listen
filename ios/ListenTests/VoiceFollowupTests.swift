@@ -3,8 +3,30 @@ import Testing
 
 @Suite struct VoiceFollowupTests {
     private func result(_ choice: String, confidence: Double = 1, probability: Double = 1) -> String {
-        let others = (1 - probability) / 2
-        return "{\"answers\":{\"followup_relation\":{\"type\":\"choice\",\"choice\":\"\(choice)\",\"confidence\":\(confidence),\"probabilities\":{\"keep\":\(choice == "keep" ? probability : others),\"supersede\":\(choice == "supersede" ? probability : others),\"new_or_unclear\":\(choice == "new_or_unclear" ? probability : others)}}}}"
+        let others = (1 - probability) / 3
+        let probabilities = ["keep", "incidental", "supersede", "new_or_unclear"]
+            .map { "\"\($0)\":\($0 == choice ? probability : others)" }.joined(separator: ",")
+        return "{\"answers\":{\"followup_relation\":{\"type\":\"choice\",\"choice\":\"\(choice)\",\"confidence\":\(confidence),\"probabilities\":{\(probabilities)}}}}"
+    }
+
+    @Test func incidentalRequiresTheSameCompleteHighConfidenceContract() {
+        #expect(VoiceFollowup.read(result("incidental")) == .incidental)
+        #expect(VoiceFollowup.read(result("incidental")).preservesWork)
+        #expect(!VoiceFollowup.read(result("incidental", confidence: 0.89)).preservesWork)
+        #expect(!VoiceFollowup.read(result("incidental", probability: 0.89)).preservesWork)
+        #expect(VoiceFollowup.read(result("incidental").replacingOccurrences(of: "\"incidental\":1.0", with: "\"incidental\":1.0,\"incidental\":1.0")) == .newOrUnclear)
+        // Older/incomplete contracts cannot accidentally preserve a new relation.
+        #expect(VoiceFollowup.read(result("incidental").replacingOccurrences(of: "\"incidental\":1.0,", with: "")) == .newOrUnclear)
+        #expect(!VoiceFollowup.Relation.supersede.preservesWork && !VoiceFollowup.Relation.newOrUnclear.preservesWork)
+    }
+
+    @Test func nativeAcknowledgementMustBeTheEntireUtterance() {
+        for text in ["Okay.", "YES!", "Ja, genau."] {
+            #expect(VoiceFollowup.isApprovalAcknowledgement(text))
+        }
+        for text in ["", "No", "Okay, not that one.", "Yes, use B.", "Yes 2", "Okay? Switch it off.", "y\u{200b}es"] {
+            #expect(!VoiceFollowup.isApprovalAcknowledgement(text))
+        }
     }
 
     @Test func onlyAConfidentCompleteClassificationPreservesWork() {

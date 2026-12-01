@@ -137,7 +137,7 @@ private actor FollowupReviewerDouble: ModelClient {
     func configure(_ value: String = "keep", held: Bool = false) { relation = value; self.held = held }
     func finish() { if let continuation { emit(continuation) }; continuation = nil }
     private func emit(_ c: AsyncThrowingStream<ModelChunk, Error>.Continuation) {
-        let p = ["keep", "supersede", "new_or_unclear"].map { "\"\($0)\":\($0 == relation ? 1 : 0)" }.joined(separator: ",")
+        let p = ["keep", "incidental", "supersede", "new_or_unclear"].map { "\"\($0)\":\($0 == relation ? 1 : 0)" }.joined(separator: ",")
         c.yield(.text("{\"answers\":{\"followup_relation\":{\"type\":\"choice\",\"choice\":\"\(relation)\",\"confidence\":1,\"probabilities\":{\(p)}}}}")); c.finish()
     }
     nonisolated func stream(model: String, system: String, user: String, maxTokens: Int) -> AsyncThrowingStream<ModelChunk, Error> {
@@ -1402,6 +1402,141 @@ private actor WorkWireDouble {
         #expect(await wire.calls == 1)
     }
 
+    @Test func aClassifiedIncidentalTurnPreservesTheCompleteCommandWithoutAuthorizingIt() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("incidental")
+        let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#, suspended: true)
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        for _ in 0..<200 { if await model.waitingForCompletion { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await model.waitingForCompletion)
+        let original = try #require(session.state.responses.first?.id)
+        session.submit("An incidental interjection.")
+        try await wait { !session.resolvingFollowup }
+        #expect(session.state.response(original)?.status == .generating)
+        #expect(await model.inputs.count == 1)
+        #expect(await wire.calls == 0)
+        await model.finish()
+        try await wait { session.pending.count == 1 }
+        #expect(session.pending[0].proposedBy == original)
+        #expect(await wire.calls == 0)
+        session.decide(session.pending[0], allow: true)
+        for _ in 0..<200 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func aNativeApprovalAcknowledgementKeepsTheSameCardAndDoesNotGrant() async throws {
+        for adaptive in [false, true] {
+            let reviewer = FollowupReviewerDouble(); await reviewer.configure("new_or_unclear")
+            let (session, model, _, wire) = try setup(adaptive: adaptive, reviewer: reviewer)
+            defer { session.stop() }
+            try await wait { session.ready }
+            session.submit("Set the synthetic lamp on.")
+            try await wait { session.pending.count == 1 }
+            let original = try #require(session.pending.first)
+            let requests = await model.inputs.count
+            session.submit("Okay.")
+            #expect(session.pending == [original] && session.canConfirmActions)
+            #expect(await model.inputs.count == requests)
+            #expect(await reviewer.calls == 0)
+            #expect(await wire.calls == 0)
+            session.decide(original, allow: true)
+            for _ in 0..<200 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+            #expect(await wire.calls == 1)
+        }
+    }
+
+    @Test func acknowledgementRevisionCannotLeaveAnOldCardActionable() async throws {
+        let (session, _, _, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        try await wait { session.pending.count == 1 }
+        let original = try #require(session.pending.first)
+        session.receive(.init(segmentID: 50, isFinal: true, revision: 1, voice: nil, speaker: .unknown,
+            text: "Okay.", startMs: 1000, endMs: 2000))
+        #expect(session.pending == [original])
+        session.receive(.init(segmentID: 50, isFinal: true, revision: 2, voice: nil, speaker: .unknown,
+            text: "Do not do that.", startMs: 1000, endMs: 2000))
+        #expect(!session.pending.contains { $0.id == original.id })
+        #expect(session.state.operation(original.id)?.state == .cancelledBeforeDispatch(.withdrawn))
+        session.decide(original, allow: true)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func anAcknowledgementCannotEraseAnUnresolvedCorrection() async throws {
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("incidental", held: true)
+        let (session, _, _, wire) = try setup(adaptive: true, reviewer: reviewer)
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        try await wait { session.pending.count == 1 }
+        let original = try #require(session.pending.first)
+        session.submit("Use a different synthetic target.")
+        for _ in 0..<200 { if await reviewer.waiting { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(session.resolvingFollowup)
+        session.submit("Okay.")
+        for _ in 0..<200 { if await reviewer.calls == 2 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await reviewer.calls == 2)
+        await reviewer.finish()
+        try await wait { !session.resolvingFollowup }
+        #expect(!session.pending.contains { $0.id == original.id })
+        session.decide(original, allow: true)
+        #expect(await wire.calls == 0)
+    }
+
+    @Test func anIdenticalInFlightActionRetainsItsExecutorReceiptAndDoesNotAskAgain() async throws {
+        for standing in [false, true] {
+            let (session, model, _, wire) = try setup(standing: standing)
+            defer { session.stop() }
+            var records: [(String, [String: Any])] = []
+            session.record = { records.append(($0, $1)) }
+            await wire.holdResult()
+            try await wait { session.ready }
+            session.submit("Set the synthetic lamp on.")
+            if !standing {
+                try await wait { session.pending.count == 1 }
+                session.decide(session.pending[0], allow: true)
+            }
+            for _ in 0..<200 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+            let original = try #require(session.state.operations.first { $0.state == .dispatched })
+            session.submit("Set the same synthetic lamp on.")
+            try await wait { records.contains { $0.1["state"] as? String == "coalesced_in_flight" } }
+            #expect(session.pending.isEmpty && session.waitingForTools)
+            #expect(session.state.operation(original.id)?.state == .dispatched)
+            #expect(await model.inputs.count == 2)
+            #expect(await wire.calls == 1)
+            let coalesced = try #require(records.first { $0.1["state"] as? String == "coalesced_in_flight" }?.1)
+            #expect(coalesced["existing_operation"] as? String == original.id.rawValue)
+            await wire.releaseResult()
+            try await wait { session.state.operation(original.id)?.state.isFinal == true }
+            let final = try #require(session.state.operation(original.id)?.state)
+            guard case .succeeded = final else { Issue.record("Original receipt lost"); continue }
+            #expect(await wire.calls == 1)
+        }
+    }
+
+    @Test func aChangedArgumentIsNotCoalescedWithTheInFlightAction() async throws {
+        let (session, model, _, wire) = try setup()
+        defer { session.stop() }
+        await wire.holdResult()
+        try await wait { session.ready }
+        session.submit("Set the synthetic lamp on.")
+        try await wait { session.pending.count == 1 }
+        let original = session.pending[0]
+        session.decide(original, allow: true)
+        for _ in 0..<200 { if await wire.calls == 1 { break }; try await Task.sleep(for: .milliseconds(5)) }
+        await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":false}}],"speech":""}"#)
+        session.submit("Set the synthetic lamp off.")
+        try await wait { session.pending.count == 1 }
+        #expect(session.pending[0].id != original.id && session.pending[0].arguments["on"] == .boolean(false))
+        #expect(await wire.calls == 1)
+        session.decide(session.pending[0], allow: false)
+        await wire.releaseResult()
+        try await wait { session.state.operation(original.id)?.state.isFinal == true }
+    }
+
     @Test func changedFollowupCannotReleaseAnOlderStandingActionWhileReviewed() async throws {
         let reviewer = FollowupReviewerDouble(); await reviewer.configure("supersede", held: true)
         let (session, model, _, wire) = try setup(standing: true, adaptive: true, reviewer: reviewer)
@@ -1425,7 +1560,7 @@ private actor WorkWireDouble {
     }
 
     @Test func stopAndNegationImmediatelyCancelWorkWithoutAClassifierDecision() async throws {
-        let reviewer = FollowupReviewerDouble()
+        let reviewer = FollowupReviewerDouble(); await reviewer.configure("incidental")
         let (session, model, _, wire) = try setup(adaptive: true, reviewer: reviewer)
         defer { session.stop() }
         await model.configure(output: #"{"calls":[{"tool":"home.light","arguments":{"on":true}}],"speech":""}"#, suspended: true)
@@ -3776,6 +3911,35 @@ extension VoiceAssistantSessions {
         #expect(await model.inputs.count == 1)
         #expect(await model.assignments.isEmpty)
         #expect(session.localSequences.isEmpty && session.pending.isEmpty)
+    }
+
+    @Test func aCoalescedWorkerReportsExistingWorkWithoutReleasingDependentSteps() async throws {
+        let (session, model, _, wire) = try await makeSession()
+        defer { session.stop() }
+        var events: [(String, [String: Any])] = []
+        session.record = { events.append(($0, $1)) }
+        await model.setPlan("""
+        ["action","sol","Read the synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
+        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[{"tool":"home.light","arguments":{"color":"red"}}]]
+        """)
+        session.submit("Read the synthetic counter.")
+        try await until { await wire.lookupWaiting }
+        let original = try #require(session.state.operations.first { $0.state == .dispatched })
+        await model.setPlan("""
+        ["action","sol","Read the same synthetic counter",["repo.lines"],[],[{"tool":"repo.lines","arguments":{}}]]
+        ["action","sol","Set the synthetic lamp red",["home.light"],["t1"],[{"tool":"home.light","arguments":{"color":"red"}}]]
+        """)
+        session.submit("Read the same synthetic counter, then set the synthetic lamp red.")
+        try await until { events.contains { $0.1["state"] as? String == "coalesced_in_flight" } }
+        try await until { !session.thinking }
+        #expect(session.pending.isEmpty && session.waitingForTools)
+        #expect(await wire.lookupCalls == 1)
+        #expect(await wire.lightCalls == 0, "a linked in-flight operation is not a new confirmed predecessor")
+        #expect(events.contains { $0.0 == "voice_reply" && ($0.1["text"] as? String)?.contains("already sent") == true })
+        await wire.finishLookup()
+        try await until { session.state.operation(original.id)?.state.isFinal == true }
+        let final = try #require(session.state.operation(original.id)?.state)
+        guard case .succeeded = final else { Issue.record("Original receipt lost"); return }
     }
 
     @Test func aQuestionDuringTheWaitKeepsTheSequenceButANewToolTurnCancelsIt() async throws {
