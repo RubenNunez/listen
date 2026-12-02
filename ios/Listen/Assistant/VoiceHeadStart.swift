@@ -21,18 +21,37 @@ struct VoiceMainRequest: Equatable, Sendable {
 /// and the output of a cancelled head start is never read.
 @MainActor final class VoiceHeadStart {
     let request: VoiceMainRequest
+    let requestID: String
     let started: Double
     let chunks: AsyncThrowingStream<ModelChunk, Error>
     private let pump: Task<Void, Never>
+    @MainActor private final class Accounting {
+        var usage: TokenUsage?
+        var cost: Double?
+    }
+    private let accounting: Accounting
+    var reportedUsage: TokenUsage? { accounting.usage }
+    var reportedCostUSD: Double? { accounting.cost }
 
-    init(client: any ModelClient, request: VoiceMainRequest, maxTokens: Int, now: Double) {
+    init(client: any ModelClient, request: VoiceMainRequest, requestID: String, maxTokens: Int, now: Double) {
         self.request = request
+        self.requestID = requestID
+        let accounting = Accounting()
+        self.accounting = accounting
         started = now
         let (chunks, continuation) = AsyncThrowingStream<ModelChunk, Error>.makeStream()
         let source = client.stream(model: request.requestModel, system: request.instructions, user: request.input, maxTokens: maxTokens)
         let pump = Task {
             do {
-                for try await chunk in source { continuation.yield(chunk) }
+                for try await chunk in source {
+                    try Task.checkCancellation()
+                    switch chunk {
+                    case .usage(let value): accounting.usage = value
+                    case .cost(let value): if value.isFinite, value >= 0 { accounting.cost = value }
+                    default: break
+                    }
+                    continuation.yield(chunk)
+                }
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)

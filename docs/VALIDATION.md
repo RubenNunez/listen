@@ -584,3 +584,45 @@ speaker:
 
 What changed is when Sol starts, so the saving is the routing wait on turns that keep
 their request. Audible latency on the phone was not measured.
+
+
+### Independent review of the parallel routing change
+
+The original head passed its existing native Session/WorkScheduling/HeadStart suites
+(163 registered tests, five optional probes skipped). Independent synthetic fixtures
+then exposed three missing cases: discarded provider usage/cost was lost, an early
+request and its replacement shared a request ID, and a work graph subtracted a main
+reservation which had already been consumed. These regression tests failed before
+correction. Stopping while routing waited already passed.
+
+The corrected implementation retains only provider-reported accounting, gives early
+requests distinct linked IDs, cancels an unused early request before decomposition,
+and subtracts only reservations that actually remain. Unknown costs stay explicitly
+unknown in the discarded request's trace. The budget gate is based on reported
+spending and a historical estimate; it is not a guarantee about a provider's eventual bill.
+
+A fake-MCP session also covers the action boundary: an early proposal never reaches
+the gateway before routing, a discarded proposal creates no operation, and a later
+adopted proposal still requires native approval. No household devices or credentials
+are involved in these fixtures.
+
+Byte-identical requests preserve request context and permissions, not identical
+stochastic answers. An already started provider request can consume usage even when
+cancelled; if web search was enabled, cancellation cannot undo a provider search that
+already began. No native operation is authorized by starting a request early. The
+latency gain is bounded by the overlap; it is not an end-to-end audible-phone result.
+
+Independent native validation after the accounting/reservation corrections executed
+996 tests without failures. The isolated review host registered 1,034 checks and
+skipped 38 opt-in probes, including two private benchmark probes. All five new
+regressions (accounting, identity, reservation limit, stop and fake-MCP approval)
+ran and passed.
+
+A separate four-turn smoke test used the owner's OpenAI API account through the
+native credential adapter, a controlled 200 ms synthetic routing reviewer, no
+bound tools, no web search and no microphone/TTS. All four replies completed; the
+three eligible main requests started 0.204–0.206 s before routing completed. The
+eight provider/reviewer request IDs were unique and no operation was created.
+This validates actual API scheduling, not real-JEV quality, a causal before/after
+speedup, or audible phone latency. Existing replay medians were independently
+recomputed; they do not justify changing routing thresholds.

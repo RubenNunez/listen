@@ -151,8 +151,8 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var generation: [ConversationResponseID: Task<Void, Never>] = [:]
     @ObservationIgnored private var routingResponses: Set<ConversationResponseID> = []
     /// What the last completed routing reply cost, 0 when its provider reported nothing;
-    /// nil until one completed. A main request starts alongside routing only once this
-    /// is known, so routing cannot exhaust the budget under an answer already started.
+    /// nil until one completed. This historical value is only a scheduling estimate,
+    /// not a billing ceiling; providers may omit costs or report a different next cost.
     @ObservationIgnored private var routingCost: Double?
     /// Whether the last routing decision kept the request it would have started without one.
     /// Decisions come in runs, so a head start follows only a kept decision: a session whose
@@ -1389,7 +1389,9 @@ final class VoiceAssistantSession {
         generation[response] = Task { [weak self] in
             guard let self else { return }
             var available = connectedTools
-            var ownsMainReservation = true
+            var mainStarted = false
+            var mainRequestID = response.rawValue
+            var adoptedHeadStart: VoiceHeadStart?
             var model = self.model, requestModel = self.requestModel, searchesWeb = self.searchesWeb
             var tier: VoiceTaskPlan.Tier = .sol
             let timeout = Task { [weak self] in
@@ -1449,10 +1451,17 @@ final class VoiceAssistantSession {
                 }
             }
             defer {
-                if !ownsMainReservation {
+                if mainStarted {
+                    // The pump may already have received accounting which cancellation
+                    // prevented the adopted consumer from reading. Never discard it.
+                    if let early = adoptedHeadStart {
+                        usage = early.reportedUsage ?? usage
+                        cost = early.reportedCostUSD ?? cost
+                    }
                     if let cost { reportedCostUSD += cost }
                     var fields = usage?.fields ?? [:]
-                    fields["request_id"] = response.rawValue
+                    fields["request_id"] = mainRequestID
+                    fields["response_id"] = response.rawValue
                     fields["model"] = model
                     fields["outcome"] = Task.isCancelled ? "cancelled" : outcome
                     fields["response"] = output
@@ -1470,18 +1479,23 @@ final class VoiceAssistantSession {
                 // so that request starts now instead of after routing (#56). A request routing
                 // changes is cancelled and the changed one starts, as before routing ended.
                 var headStart: VoiceHeadStart?
-                defer { headStart?.cancel() }
+                defer {
+                    if let early = headStart {
+                        if adoptedHeadStart == nil { discardHeadStart(early, response: response, outcome: "cancelled") }
+                        else { early.cancel() }
+                    }
+                }
                 let unrouted = { [model] in try self.mainRequest(model: model, usesTools: true, usesWeb: true, hint: nil, filler: nil,
                                                             payload: payload, connectedTools: connectedTools, refreshing: refreshingObservation) }
                 if mayStartBeforeRouting() {
                     let request = try unrouted()
-                    mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
-                    // Reported as superseded unless routing keeps it; the kept request reports its own end.
-                    outcome = "superseded_by_routing"
+                    mainReservations.remove(response); startedModelRequests += 1
                     record?("voice_model", ["model": request.model, "state": "requested", "started": "before_routing"])
-                    record?("model_request", ["request_id": response.rawValue, "model": request.model, "agent": "voice",
+                    let earlyID = response.rawValue + ".head_start"
+                    trace.request(earlyID, response: response.rawValue, purpose: "answer_head_start")
+                    record?("model_request", ["request_id": earlyID, "response_id": response.rawValue, "model": request.model, "agent": "voice",
                                               "instructions": request.instructions, "input": request.input, "started": "before_routing"])
-                    headStart = VoiceHeadStart(client: client, request: request, maxTokens: 900, now: now())
+                    headStart = VoiceHeadStart(client: client, request: request, requestID: earlyID, maxTokens: 900, now: now())
                 }
                 let planning = await planTurn(response, payload: payload, utterance: turn.text, preparation: preparation)
                 routingResponses.remove(response)
@@ -1497,13 +1511,19 @@ final class VoiceAssistantSession {
                     }
                     localSequences.removeAll { $0.id != response }
                 }
-                guard reportedCostUSD < budgetUSD else {
+                guard reportedCostUSD + (headStart?.reportedCostUSD ?? 0) < budgetUSD else {
                     failure = localized("This session reached its configured model budget.", "Diese Sitzung hat ihr konfiguriertes Modellbudget erreicht.")
                     send(.interrupted(response: response))
                     return
                 }
-                if planning.multipleTasks, try await scheduleWork(response, payload: payload, connectedTools: connectedTools, earlyAction: planning.earlyAction, usesWeb: planning.usesWeb) {
-                    return
+                if planning.multipleTasks {
+                    // The work graph replaces this request. Stop it before any planner
+                    // or worker starts, not after the whole graph has finished.
+                    if let early = headStart {
+                        discardHeadStart(early, response: response, outcome: "superseded_by_routing")
+                        headStart = nil
+                    }
+                    if try await scheduleWork(response, payload: payload, connectedTools: connectedTools, earlyAction: planning.earlyAction, usesWeb: planning.usesWeb) { return }
                 }
                 model = planning.model; tier = planning.tier
                 if tier == .astra { deepResponses.insert(response) }
@@ -1533,15 +1553,18 @@ final class VoiceAssistantSession {
                     record?("voice_route", ["response": response.rawValue, "state": "main_request_kept",
                         "started_before_routing_s": now() - early.started])
                     outcome = "failed"
+                    mainRequestID = early.requestID
+                    mainStarted = true
+                    adoptedHeadStart = early
                     chunks = early.chunks
                 } else {
                     if let early = headStart {
-                        early.cancel(); headStart = nil
-                        record?("usage", ["request_id": response.rawValue, "model": early.request.model, "outcome": "superseded_by_routing"])
+                        discardHeadStart(early, response: response, outcome: "superseded_by_routing")
+                        headStart = nil
                         record?("voice_route", ["response": response.rawValue, "state": "main_request_replaced"])
                         outcome = "failed"
                     }
-                    mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
+                    mainReservations.remove(response); mainStarted = true; startedModelRequests += 1
                     record?("voice_model", ["model": model, "state": "requested"])
                     record?("model_request", ["request_id": response.rawValue, "model": model, "agent": "voice",
                                               "instructions": instructions, "input": input])
@@ -1554,7 +1577,7 @@ final class VoiceAssistantSession {
                     case .text(let text):
                         if text.contains(where: { !$0.isWhitespace }) {
                             if answerTextStarted.insert(response).inserted {
-                                record?("voice_first_text", ["request_id": response.rawValue, "model": model])
+                                record?("voice_first_text", ["request_id": mainRequestID, "response_id": response.rawValue, "model": model])
                             }
                             if acknowledged == response { acknowledgementTimer?.cancel(); acknowledgementTimer = nil }
                         }
@@ -1718,7 +1741,7 @@ final class VoiceAssistantSession {
             let body = canStartEarly ? stream.body(raw) : raw
             timedPlanAttempted = body.contains("\"wait\"")
             plan = try VoiceWorkPlan.read(body, tools: Set(connectedTools.keys), descriptors: connectedTools)
-            guard !configuration.limitModelRequests || modelRequests + plan.tasks.filter({ $0.kind != .wait }).count - 1 <= configuration.maximumTurns else {
+            guard !configuration.limitModelRequests || modelRequests + plan.tasks.filter({ $0.kind != .wait }).count - (mainReservations.contains(root) ? 1 : 0) <= configuration.maximumTurns else {
                 record?("voice_task_plan", ["response": root.rawValue, "state": "fallback_budget"])
                 if earlyActions[root]?.call != nil { return try await finishEarlyWithoutPlan(root) }
                 if plan.hasWait {
@@ -2040,9 +2063,26 @@ final class VoiceAssistantSession {
         return (1...2).contains(words.count) && words.allSatisfy(acknowledgement.contains)
     }
 
+    /// Accounts only values actually reported by the provider. A missing value stays
+    /// explicitly unknown; cancelling a request is not evidence of zero consumption.
+    private func discardHeadStart(_ early: VoiceHeadStart, response: ConversationResponseID, outcome: String) {
+        early.cancel()
+        if let cost = early.reportedCostUSD { reportedCostUSD += cost }
+        var fields = early.reportedUsage?.fields ?? [:]
+        fields["request_id"] = early.requestID
+        fields["response_id"] = response.rawValue
+        fields["model"] = early.request.model
+        fields["outcome"] = outcome
+        fields["usage_reported"] = early.reportedUsage != nil
+        fields["cost_reported"] = early.reportedCostUSD != nil
+        if let cost = early.reportedCostUSD { fields["cost_usd"] = cost }
+        record?("usage", fields)
+    }
+
     /// A head start needs routing that waits for a reply and kept the request last time, room
     /// within the request limit for routing and a possible replacement, and a known routing
-    /// cost that still leaves budget, so routing cannot exhaust it under a started answer.
+    /// cost estimate that still leaves reported budget. Provider costs may be unknown or
+    /// vary; this is a gate on reported spending, not a guaranteed billing ceiling.
     private func mayStartBeforeRouting() -> Bool {
         guard configuration.adaptiveRouting, openingReviewer != nil, routingKeptRequest, let routingCost,
               reportedCostUSD + routingCost < budgetUSD else { return false }
