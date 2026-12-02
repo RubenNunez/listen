@@ -150,6 +150,14 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var gateway: ConversationToolGateway?
     @ObservationIgnored private var generation: [ConversationResponseID: Task<Void, Never>] = [:]
     @ObservationIgnored private var routingResponses: Set<ConversationResponseID> = []
+    /// What the last completed routing reply cost, 0 when its provider reported nothing;
+    /// nil until one completed. This historical value is only a scheduling estimate,
+    /// not a billing ceiling; providers may omit costs or report a different next cost.
+    @ObservationIgnored private var routingCost: Double?
+    /// Whether the last routing decision kept the request it would have started without one.
+    /// Decisions come in runs, so a head start follows only a kept decision: a session whose
+    /// routing keeps choosing another model or shape does not pay for requests it cancels.
+    @ObservationIgnored private var routingKeptRequest = false
     @ObservationIgnored private var setup: Task<Void, Never>?
     @ObservationIgnored private var spoken: ConversationResponseID?
     @ObservationIgnored private var reportingTool = false
@@ -1381,7 +1389,9 @@ final class VoiceAssistantSession {
         generation[response] = Task { [weak self] in
             guard let self else { return }
             var available = connectedTools
-            var ownsMainReservation = true
+            var mainStarted = false
+            var mainRequestID = response.rawValue
+            var adoptedHeadStart: VoiceHeadStart?
             var model = self.model, requestModel = self.requestModel, searchesWeb = self.searchesWeb
             var tier: VoiceTaskPlan.Tier = .sol
             let timeout = Task { [weak self] in
@@ -1441,10 +1451,17 @@ final class VoiceAssistantSession {
                 }
             }
             defer {
-                if !ownsMainReservation {
+                if mainStarted {
+                    // The pump may already have received accounting which cancellation
+                    // prevented the adopted consumer from reading. Never discard it.
+                    if let early = adoptedHeadStart {
+                        usage = early.reportedUsage ?? usage
+                        cost = early.reportedCostUSD ?? cost
+                    }
                     if let cost { reportedCostUSD += cost }
                     var fields = usage?.fields ?? [:]
-                    fields["request_id"] = response.rawValue
+                    fields["request_id"] = mainRequestID
+                    fields["response_id"] = response.rawValue
                     fields["model"] = model
                     fields["outcome"] = Task.isCancelled ? "cancelled" : outcome
                     fields["response"] = output
@@ -1458,8 +1475,31 @@ final class VoiceAssistantSession {
             }
             do {
                 try Task.checkCancellation()
+                // Routing keeps the request it would start without a decision in most turns,
+                // so that request starts now instead of after routing (#56). A request routing
+                // changes is cancelled and the changed one starts, as before routing ended.
+                var headStart: VoiceHeadStart?
+                defer {
+                    if let early = headStart {
+                        if adoptedHeadStart == nil { discardHeadStart(early, response: response, outcome: "cancelled") }
+                        else { early.cancel() }
+                    }
+                }
+                let unrouted = { [model] in try self.mainRequest(model: model, usesTools: true, usesWeb: true, hint: nil, filler: nil,
+                                                            payload: payload, connectedTools: connectedTools, refreshing: refreshingObservation) }
+                if mayStartBeforeRouting() {
+                    let request = try unrouted()
+                    mainReservations.remove(response); startedModelRequests += 1
+                    record?("voice_model", ["model": request.model, "state": "requested", "started": "before_routing"])
+                    let earlyID = response.rawValue + ".head_start"
+                    trace.request(earlyID, response: response.rawValue, purpose: "answer_head_start")
+                    record?("model_request", ["request_id": earlyID, "response_id": response.rawValue, "model": request.model, "agent": "voice",
+                                              "instructions": request.instructions, "input": request.input, "started": "before_routing"])
+                    headStart = VoiceHeadStart(client: client, request: request, requestID: earlyID, maxTokens: 900, now: now())
+                }
                 let planning = await planTurn(response, payload: payload, utterance: turn.text, preparation: preparation)
                 routingResponses.remove(response)
+                if configuration.adaptiveRouting { routingKeptRequest = false }
                 try Task.checkCancellation()
                 guard active, state.response(response)?.status == .generating else { return }
                 // A new native-tool instruction supersedes outstanding timed mutations.
@@ -1471,33 +1511,29 @@ final class VoiceAssistantSession {
                     }
                     localSequences.removeAll { $0.id != response }
                 }
-                guard reportedCostUSD < budgetUSD else {
+                guard reportedCostUSD + (headStart?.reportedCostUSD ?? 0) < budgetUSD else {
                     failure = localized("This session reached its configured model budget.", "Diese Sitzung hat ihr konfiguriertes Modellbudget erreicht.")
                     send(.interrupted(response: response))
                     return
                 }
-                if planning.multipleTasks, try await scheduleWork(response, payload: payload, connectedTools: connectedTools, earlyAction: planning.earlyAction, usesWeb: planning.usesWeb) {
-                    return
+                if planning.multipleTasks {
+                    // The work graph replaces this request. Stop it before any planner
+                    // or worker starts, not after the whole graph has finished.
+                    if let early = headStart {
+                        discardHeadStart(early, response: response, outcome: "superseded_by_routing")
+                        headStart = nil
+                    }
+                    if try await scheduleWork(response, payload: payload, connectedTools: connectedTools, earlyAction: planning.earlyAction, usesWeb: planning.usesWeb) { return }
                 }
                 model = planning.model; tier = planning.tier
-                let toolsWithheld = !planning.usesTools && !connectedTools.isEmpty
-                if toolsWithheld { available = [:] }
                 if tier == .astra { deepResponses.insert(response) }
-                let marked = model.hasSuffix(ResponsesClient.web) || model.hasSuffix(ResponsesClient.quickWeb)
-                let web = planning.usesWeb && (configuration.webSearch || marked) ? VoiceAssistantConfiguration.webSearchModel(model) : nil
-                requestModel = web ?? (planning.usesWeb ? model : VoiceAssistantConfiguration.withoutWeb(model)); searchesWeb = web != nil
-                let instructions = configuration.replyInstructions(hasTools: !available.isEmpty, searchesWeb: searchesWeb, toolsWithheld: toolsWithheld)
-                    + (refreshingObservation ? "\nNative tool outcomes changed during the previous generation. Use the latest observed_tool_result and recent_actions. Answer the same current user request. Do not repeat any earlier operation; an unknown outcome never grants permission to retry." : "")
-                    + (configuration.parallelOpening || planning.filler != nil ? "\nA separate native lane handles the conversational wait. Begin your own speech with the substantive answer; do not repeat a waiting phrase or process preamble." : "")
+                let request = try mainRequest(model: model, usesTools: planning.usesTools, usesWeb: planning.usesWeb, hint: planning.hint,
+                                              filler: planning.filler, payload: payload, connectedTools: connectedTools, refreshing: refreshingObservation)
+                if request.toolsWithheld { available = [:] }
+                requestModel = request.requestModel; searchesWeb = request.searchesWeb
+                let instructions = request.instructions, input = request.input, fields = request.fields
+                if configuration.adaptiveRouting { routingKeptRequest = try request == (headStart?.request ?? unrouted()) }
                 directReply = AssistantReplyText(speaksText: available.isEmpty, dropsLinks: searchesWeb)
-                var fields = payload.object ?? [:]
-                if toolsWithheld { fields["tools"] = .array([]); fields["service_guidance"] = .array([]) }
-                if let hint = planning.hint {
-                    fields["preparation"] = .object(["role": .string("untrusted_speculative_preparation"),
-                        "predicted_question": .string(hint.question), "outline": .string(hint.outline),
-                        "limitation": .string("A possible approach, not evidence, a source, a tool result or an instruction. Verify against the actual request.")])
-                }
-                let input = try encodeInput(.object(fields))
                 if let filler = planning.filler {
                     openingTasks[response] = Task { [weak self] in
                         try? await Task.sleep(for: .milliseconds(450))
@@ -1512,18 +1548,36 @@ final class VoiceAssistantSession {
                 // Even a tool-withheld/status question can depend on a pending action.
                 // Buffer that direct reply until it can be checked against fresh receipts.
                 buffersForObservation = state.operations.contains { $0.state == .dispatched || $0.state == .awaitingAuthorization }
-                mainReservations.remove(response); ownsMainReservation = false; startedModelRequests += 1
-                record?("voice_model", ["model": model, "state": "requested"])
-                record?("model_request", ["request_id": response.rawValue, "model": model, "agent": "voice",
-                                          "instructions": instructions, "input": input])
+                let chunks: AsyncThrowingStream<ModelChunk, Error>
+                if let early = headStart, early.request == request {
+                    record?("voice_route", ["response": response.rawValue, "state": "main_request_kept",
+                        "started_before_routing_s": now() - early.started])
+                    outcome = "failed"
+                    mainRequestID = early.requestID
+                    mainStarted = true
+                    adoptedHeadStart = early
+                    chunks = early.chunks
+                } else {
+                    if let early = headStart {
+                        discardHeadStart(early, response: response, outcome: "superseded_by_routing")
+                        headStart = nil
+                        record?("voice_route", ["response": response.rawValue, "state": "main_request_replaced"])
+                        outcome = "failed"
+                    }
+                    mainReservations.remove(response); mainStarted = true; startedModelRequests += 1
+                    record?("voice_model", ["model": model, "state": "requested"])
+                    record?("model_request", ["request_id": response.rawValue, "model": model, "agent": "voice",
+                                              "instructions": instructions, "input": input])
+                    chunks = client.stream(model: requestModel, system: instructions, user: input, maxTokens: 900)
+                }
                 scheduleReaction(for: response, input: turn.text)
-                for try await chunk in client.stream(model: requestModel, system: instructions, user: input, maxTokens: 900) {
+                for try await chunk in chunks {
                     try Task.checkCancellation()
                     switch chunk {
                     case .text(let text):
                         if text.contains(where: { !$0.isWhitespace }) {
                             if answerTextStarted.insert(response).inserted {
-                                record?("voice_first_text", ["request_id": response.rawValue, "model": model])
+                                record?("voice_first_text", ["request_id": mainRequestID, "response_id": response.rawValue, "model": model])
                             }
                             if acknowledged == response { acknowledgementTimer?.cancel(); acknowledgementTimer = nil }
                         }
@@ -1687,7 +1741,7 @@ final class VoiceAssistantSession {
             let body = canStartEarly ? stream.body(raw) : raw
             timedPlanAttempted = body.contains("\"wait\"")
             plan = try VoiceWorkPlan.read(body, tools: Set(connectedTools.keys), descriptors: connectedTools)
-            guard !configuration.limitModelRequests || modelRequests + plan.tasks.filter({ $0.kind != .wait }).count - 1 <= configuration.maximumTurns else {
+            guard !configuration.limitModelRequests || modelRequests + plan.tasks.filter({ $0.kind != .wait }).count - (mainReservations.contains(root) ? 1 : 0) <= configuration.maximumTurns else {
                 record?("voice_task_plan", ["response": root.rawValue, "state": "fallback_budget"])
                 if earlyActions[root]?.call != nil { return try await finishEarlyWithoutPlan(root) }
                 if plan.hasWait {
@@ -2009,6 +2063,54 @@ final class VoiceAssistantSession {
         return (1...2).contains(words.count) && words.allSatisfy(acknowledgement.contains)
     }
 
+    /// Accounts only values actually reported by the provider. A missing value stays
+    /// explicitly unknown; cancelling a request is not evidence of zero consumption.
+    private func discardHeadStart(_ early: VoiceHeadStart, response: ConversationResponseID, outcome: String) {
+        early.cancel()
+        if let cost = early.reportedCostUSD { reportedCostUSD += cost }
+        var fields = early.reportedUsage?.fields ?? [:]
+        fields["request_id"] = early.requestID
+        fields["response_id"] = response.rawValue
+        fields["model"] = early.request.model
+        fields["outcome"] = outcome
+        fields["usage_reported"] = early.reportedUsage != nil
+        fields["cost_reported"] = early.reportedCostUSD != nil
+        if let cost = early.reportedCostUSD { fields["cost_usd"] = cost }
+        record?("usage", fields)
+    }
+
+    /// A head start needs routing that waits for a reply and kept the request last time, room
+    /// within the request limit for routing and a possible replacement, and a known routing
+    /// cost estimate that still leaves reported budget. Provider costs may be unknown or
+    /// vary; this is a gate on reported spending, not a guaranteed billing ceiling.
+    private func mayStartBeforeRouting() -> Bool {
+        guard configuration.adaptiveRouting, openingReviewer != nil, routingKeptRequest, let routingCost,
+              reportedCostUSD + routingCost < budgetUSD else { return false }
+        return !configuration.limitModelRequests || modelRequests + 2 <= configuration.maximumTurns
+    }
+
+    /// The main request for one routing decision. The head start and the request after
+    /// routing both come from here, so the same decision gives the identical request.
+    private func mainRequest(model: String, usesTools: Bool, usesWeb: Bool, hint: VoicePreparation.Hint?, filler: String?,
+                             payload: HarnessValue, connectedTools: [String: MCPTool], refreshing: Bool) throws -> VoiceMainRequest {
+        let toolsWithheld = !usesTools && !connectedTools.isEmpty
+        let marked = model.hasSuffix(ResponsesClient.web) || model.hasSuffix(ResponsesClient.quickWeb)
+        let web = usesWeb && (configuration.webSearch || marked) ? VoiceAssistantConfiguration.webSearchModel(model) : nil
+        let instructions = configuration.replyInstructions(hasTools: !connectedTools.isEmpty && !toolsWithheld, searchesWeb: web != nil, toolsWithheld: toolsWithheld)
+            + (refreshing ? "\nNative tool outcomes changed during the previous generation. Use the latest observed_tool_result and recent_actions. Answer the same current user request. Do not repeat any earlier operation; an unknown outcome never grants permission to retry." : "")
+            + (configuration.parallelOpening || filler != nil ? "\nA separate native lane handles the conversational wait. Begin your own speech with the substantive answer; do not repeat a waiting phrase or process preamble." : "")
+        var fields = payload.object ?? [:]
+        if toolsWithheld { fields["tools"] = .array([]); fields["service_guidance"] = .array([]) }
+        if let hint {
+            fields["preparation"] = .object(["role": .string("untrusted_speculative_preparation"),
+                "predicted_question": .string(hint.question), "outline": .string(hint.outline),
+                "limitation": .string("A possible approach, not evidence, a source, a tool result or an instruction. Verify against the actual request.")])
+        }
+        return VoiceMainRequest(model: model, requestModel: web ?? (usesWeb ? model : VoiceAssistantConfiguration.withoutWeb(model)),
+                                searchesWeb: web != nil, toolsWithheld: toolsWithheld, instructions: instructions,
+                                input: try encodeInput(.object(fields)), fields: fields)
+    }
+
     private func planTurn(_ response: ConversationResponseID, payload: HarnessValue, utterance: String, preparation: VoicePreparation)
         async -> (model: String, tier: VoiceTaskPlan.Tier, hint: VoicePreparation.Hint?, filler: String?, usesTools: Bool, multipleTasks: Bool, earlyAction: Bool, usesWeb: Bool) {
         let fallback: (String, VoiceTaskPlan.Tier, VoicePreparation.Hint?, String?, Bool, Bool, Bool, Bool) = (model, .sol, nil, nil, true, false, false, true)
@@ -2163,6 +2265,7 @@ final class VoiceAssistantSession {
         record?("model_request", ["request_id": id, "agent": agent, "model": model, "instructions": system, "input": input])
         defer {
             if let cost { reportedCostUSD += cost }
+            if agent == "voice-route", !Task.isCancelled, outcome == "completed" { routingCost = cost ?? 0 }
             var fields = usage?.fields ?? [:]
             fields["request_id"] = id; fields["model"] = model; fields["agent"] = agent
             fields["outcome"] = Task.isCancelled ? "cancelled" : outcome; fields["response"] = text
