@@ -73,7 +73,16 @@ struct AssistantView: View {
                     .animation(.smooth(duration: 0.3), value: status)
                 Spacer(minLength: 32)
                 VStack(alignment: .leading, spacing: 16) {
-                    if replyShown, !assistant.lastReply.isEmpty {
+                    if let receipt = assistant.toolFeedbackNotice {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(assistant.language == .de ? "Rückmeldung" : "Tool update")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(receipt).textSelection(.enabled)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("assistant.toolFeedback")
+                    }
+                    if replyShown, !assistant.lastReply.isEmpty, assistant.toolFeedbackNotice != assistant.lastReply {
                         if reduceMotion {
                             Text(assistant.lastReply).font(.title3).textSelection(.enabled)
                                 .accessibilityIdentifier("assistant.reply")
