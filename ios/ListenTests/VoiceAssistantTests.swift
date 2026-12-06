@@ -2964,6 +2964,84 @@ private actor WorkWireDouble {
         }
     }
 
+    @Test func aQueuedReceiptIsVisibleDuringGenerationAndRemainsVisibleAfterStop() async throws {
+        let (session, model, voice, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        let action = try #require(session.pending.first)
+        await wire.holdResult()
+        session.decide(action, allow: true)
+        for _ in 0..<200 {
+            if await wire.calls == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await wire.calls == 1)
+        await model.configure(output: #"{"speech":"An unrelated explanation.","calls":[]}"#, suspended: true)
+        session.submit("Explain another synthetic fact.")
+        for _ in 0..<200 {
+            if await model.waitingForCompletion { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await model.waitingForCompletion)
+        await wire.releaseResult()
+        try await wait { session.state.operation(action.id)?.state.isFinal == true }
+        let expected = "The service has responded. Details are available in the app."
+        #expect(session.toolFeedbackNotice == expected && voice.spoken.isEmpty)
+        session.stop()
+        await model.finish()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(session.toolFeedbackNotice == expected && voice.spoken.isEmpty)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func aToolCompletionWhilePausedWaitsForResumeWithoutRepeatingTheAction() async throws {
+        let (session, _, voice, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        for _ in 0..<200 {
+            if await wire.calls == 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await wire.calls == 1)
+        session.setPaused(true)
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        #expect(voice.spoken.isEmpty)
+        session.setPaused(false)
+        try await wait { voice.spoken.count == 1 }
+        #expect(session.lastReply == "The service has responded. Details are available in the app.")
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func anInterruptedToolReportWaitsBehindTheNextAnswerAndIsDeliveredOnce() async throws {
+        let (session, model, voice, wire) = try setup()
+        defer { session.stop() }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        session.decide(try #require(session.pending.first), allow: true)
+        try await wait { voice.spoken.count == 1 }
+        await model.configure(output: #"{"speech":"A separate synthetic explanation.","calls":[]}"#)
+        session.submit("Explain a different synthetic fact.")
+        try await wait { !session.thinking && voice.spoken.count == 2 }
+        try #require(voice.spoken.count == 2)
+        #expect(voice.spoken[1].0 == "A separate synthetic explanation.")
+        voice.finished?(voice.spoken[1].1)
+        try await wait { voice.spoken.count == 3 }
+        try #require(voice.spoken.count == 3)
+        #expect(voice.spoken[2].0 == "The service has responded. Details are available in the app.")
+        voice.finished?(voice.spoken[2].1)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(voice.spoken.count == 3 && !session.speaking)
+        #expect(await wire.calls == 1)
+    }
+
     @Test func twoConfirmedToolReportsFinishInOrderInsteadOfCuttingEachOtherOff() async throws {
         let (session, model, speaker, wire) = try setup()
         defer { session.stop() }

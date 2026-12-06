@@ -23,6 +23,8 @@ final class VoiceAssistantSession {
         return status == .interrupted || status == .stopped
     }
     private(set) var lastToolDetail: String?
+    /// An authoritative receipt remains visible while its spoken report is waiting or interrupted.
+    private(set) var toolFeedbackNotice: String?
     private(set) var failure: String?
     private(set) var permissionFailure: String?
     private(set) var pending: [ConversationOperationRequest] = []
@@ -164,7 +166,9 @@ final class VoiceAssistantSession {
     @ObservationIgnored private var observedToolVersion = 0
     @ObservationIgnored private var coalescedOperations: Set<ConversationOperationID> = []
     @ObservationIgnored private var coalescedRunningOperations: [ConversationOperationID: ConversationOperationID] = [:]
-    @ObservationIgnored private var waitingToolReports: [(text: String, detail: String?, request: ConversationOperationRequest?)] = []
+    private typealias ToolReport = (text: String, detail: String?, request: ConversationOperationRequest?)
+    @ObservationIgnored private var waitingToolReports: [ToolReport] = []
+    @ObservationIgnored private var currentToolReport: ToolReport?
     @ObservationIgnored private var settlingTask: Task<Void, Never>?
     @ObservationIgnored private let modelTimeout: Duration
     @ObservationIgnored private var history: [HarnessValue] = []
@@ -332,6 +336,10 @@ final class VoiceAssistantSession {
             self.audible = false
             self.voiceFlowing = false
             self.settlePlayback()
+            if self.reportingTool {
+                self.currentToolReport = nil
+                self.toolFeedbackNotice = self.waitingToolReports.last?.text
+            }
             self.reportingTool = false
             self.drainWorkReplies()
             self.drainToolReports()
@@ -352,6 +360,9 @@ final class VoiceAssistantSession {
             send(.playbackFailed(response: id))
             record?("voice_playback", voiceFields.merging(["response": id.rawValue, "state": "failed"]) { $1 })
             settlePlayback()
+            // The receipt stays visible. Do not loop retries against a failing voice.
+            currentToolReport = nil
+            reportingTool = false
             drainWorkReplies()
             drainToolReports()
         }
@@ -364,10 +375,13 @@ final class VoiceAssistantSession {
                 return
             }
             guard spoken == id else { return }
+            retainInterruptedToolReport()
             record?("voice_playback", ["response": id.rawValue, "state": "cancelled",
                 "audio": "player cancellation callback, not measured as sound"])
             audible = false
             voiceFlowing = false
+            spoken = nil
+            speaking = false
             send(.interrupted(response: id))
             settlePlayback()
         }
@@ -860,6 +874,7 @@ final class VoiceAssistantSession {
         if !waitingToolReports.isEmpty {
             record?("voice_tool_feedback", ["state": "preserved_on_interruption", "count": waitingToolReports.count])
         }
+        retainInterruptedToolReport()
         reportingTool = false
         let hadPlayback = speaking
         if hadPlayback || thinking { VoiceTiming.note("voice_interrupt", ["state": hadPlayback ? "speaking" : "thinking"]) }
@@ -998,6 +1013,7 @@ final class VoiceAssistantSession {
         settling = false
         pending.removeAll()
         waitingToolReports.removeAll()
+        currentToolReport = nil
         for task in generation.values { task.cancel() }
         thinking = false
         if let gateway { Task { await gateway.stop() } }
@@ -1064,7 +1080,10 @@ final class VoiceAssistantSession {
                 // Model EOF can precede playback by seconds; then the reducer stops
                 // playback without cancelling a generation that already finished.
                 updateDelivery(id, to: "interrupted_unconfirmed")
-                if spoken == id { speaker.stop(); spoken = nil; speaking = false; audible = false; voiceFlowing = false }
+                if spoken == id {
+                    retainInterruptedToolReport()
+                    speaker.stop(); spoken = nil; speaking = false; audible = false; voiceFlowing = false
+                }
             case .requestAuthorization(let request):
                 guard let gateway else { continue }
                 if coalesceInFlight(request) { continue }
@@ -1126,10 +1145,10 @@ final class VoiceAssistantSession {
                 if scheduledOperations.remove(id) != nil { continue }
                 // The observation is already in history; only its spoken report waits.
                 // A late result must not replace the current answer or its opening.
-                if thinking || speaking || spoken != nil || acknowledgement != nil {
-                    waitingToolReports.append((text, detail, request))
-                    record?("voice_tool_feedback", ["state": "queued", "operation": id.rawValue])
-                } else { say(text, toolDetail: detail, toolReport: true, origin: request) }
+                toolFeedbackNotice = text
+                waitingToolReports.append((text, detail, request))
+                record?("voice_tool_feedback", ["state": "queued", "operation": id.rawValue])
+                drainToolReports()
             case .beginCapture, .endCapture, .enqueueAudio: break // Shared SessionModel owns the audio lifecycle.
             }
         }
@@ -1165,9 +1184,22 @@ final class VoiceAssistantSession {
             var fields: [String: Any] = ["state": "dequeued", "remaining": waitingToolReports.count]
             fields["operation"] = next.request?.id.rawValue
             record?("voice_tool_feedback", fields)
+            currentToolReport = next
             say(next.text, toolDetail: next.detail, toolReport: true, origin: next.request)
             if configuration.speakReplies { return }
+            reportingTool = false
+            currentToolReport = nil
+            toolFeedbackNotice = waitingToolReports.last?.text
         }
+    }
+
+    private func retainInterruptedToolReport() {
+        guard let report = currentToolReport else { return }
+        currentToolReport = nil
+        waitingToolReports.insert(report, at: 0)
+        toolFeedbackNotice = waitingToolReports.last?.text
+        record?("voice_tool_feedback", ["state": "retained_after_interruption",
+            "operation": report.request?.id.rawValue ?? "", "count": waitingToolReports.count])
     }
 
     private func relateFollowup(_ turn: ConversationTurn, work: Set<ConversationResponseID>, reviewer: any ModelClient) {
@@ -1304,6 +1336,7 @@ final class VoiceAssistantSession {
                                  relatedTurns: [ConversationTurnID] = []) {
         if !refreshingObservation { images.cancel() }
         lastToolDetail = nil
+        if currentToolReport == nil && waitingToolReports.isEmpty { toolFeedbackNotice = nil }
         // Interrupt old generation, while already dispatched tools keep their own state.
         let preparation = prepared
         prepared = .init()

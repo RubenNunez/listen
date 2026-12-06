@@ -626,3 +626,14 @@ eight provider/reviewer request IDs were unique and no operation was created.
 This validates actual API scheduling, not real-JEV quality, a causal before/after
 speedup, or audible phone latency. Existing replay medians were independently
 recomputed; they do not justify changing routing thresholds.
+
+
+## Interrupted native tool feedback (6 December 2026)
+
+Private owner-approved trace review found a confirmed operation whose feedback remained queued until the session stopped. Recorded utterances and provider payloads remain outside Git, and no recorded device command was replayed.
+
+Two new deterministic native regressions reproduce receipt loss with the previous production logic: completion while paused and interruption of a spoken receipt. Both failed in the controlled before run. After the change, receipt text is observable immediately, paused completion waits for resume, and an interrupted report is retained until a later reply boundary without repeating the native operation. A third regression verifies visible receipt preservation across stop with no additional speech or dispatch. A failing voice leaves the receipt visible without an automatic retry loop; stop never starts a new spoken report.
+
+The isolated Mac Catalyst run executed 999 passing unit tests with no failures; 37 optional probes were skipped, including one private configuration-readback probe. The focused run separately executed 138 checks, including that opt-in readback, with three optional probes skipped. It verified that the owner-prepared Mac/iPhone metadata adds only a read-only source-search binding with per-use confirmation. Credential adapters were not read, and no external tool call was made. Test hosts used distinct bundle IDs, a headless entrypoint, disabled physical input and muted speech. Private probes and entrypoint instrumentation were removed after the run.
+
+The UI receipt is separate from the current model answer and never grants permission or implies a retry. Existing service-neutral result parsing, native grants and coalescing remain unchanged. This does not establish acoustic performance or solve every continuously interrupted generation. Generic pending acknowledgements are tracked separately in #58; follow-up relevance remains in #16.
