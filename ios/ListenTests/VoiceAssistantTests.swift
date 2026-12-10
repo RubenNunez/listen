@@ -1736,7 +1736,7 @@ private actor WorkWireDouble {
         }
         Issue.record("Timed out waiting for a synthetic assistant event")
     }
-    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, guidance: String? = nil, descriptor: MCPTool = syntheticTool, acknowledgementDelay: Duration = .milliseconds(900), language: Language = .en) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
+    private func setup(standing: Bool = false, maximumTurns: Int = 40, limitModelRequests: Bool = false, timeout: Duration = .seconds(30), budget: Double = .greatestFiniteMagnitude, withTools: Bool = true, storeFile: URL? = nil, adaptive: Bool = false, webSearch: Bool = false, modelName: String = "synthetic", reviewer: (any ModelClient)? = nil, context: AssistantContext = .init(), keepNotes: Bool = true, speakReplies: Bool = true, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, guidance: String? = nil, descriptor: MCPTool = syntheticTool, acknowledgementDelay: Duration = .milliseconds(900), language: Language = .en, makeSpeaker: @escaping (VoiceAssistantConfiguration) -> any AssistantSpeechOutput = { TalkBack.speaker(for: $0) }) throws -> (VoiceAssistantSession, VoiceModelDouble, VoiceSpeakerDouble, MCPWireDouble) {
         let wire = MCPWireDouble(guidance: guidance, catalogue: [descriptor]), model = VoiceModelDouble(), speaker = VoiceSpeakerDouble()
         let store = MCPStore(file: storeFile ?? FileManager.default.temporaryDirectory.appending(path: "voice-tests-\(UUID())/mcp.json"),
             readSecret: { _ in nil }, writeSecret: { _, _ in }, deleteSecret: { _ in },
@@ -1750,7 +1750,7 @@ private actor WorkWireDouble {
         config.speakReplies = speakReplies
         config.webSearch = webSearch
         let system = ListenSystem.builtIns.first { $0.id == "voice-assistant" }!
-        let session = VoiceAssistantSession(topic: topic, system: system, configuration: config, client: model, model: modelName, speaker: speaker, modelTimeout: timeout, acknowledgementDelay: acknowledgementDelay, reactionDelay: nil, budgetUSD: budget, context: context, now: now, openingReviewer: reviewer)
+        let session = VoiceAssistantSession(topic: topic, system: system, configuration: config, client: model, model: modelName, speaker: speaker, modelTimeout: timeout, acknowledgementDelay: acknowledgementDelay, reactionDelay: nil, budgetUSD: budget, context: context, makeSpeaker: makeSpeaker, now: now, openingReviewer: reviewer)
         session.start(store: store)
         return (session, model, speaker, wire)
     }
@@ -3205,6 +3205,138 @@ private actor WorkWireDouble {
         #expect(voice.spoken.last?.0 == "The service has responded. Details are available in the app.")
         #expect(await model.inputs.last?.contains("I'm on it.") == false)
         #expect(session.modelRequests == 2)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func aToolReceiptWaitsForIncomingSpeechAndResumesAtQuiet() async throws {
+        let (session, _, voice, wire) = try setup()
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        var waitingFor: [String] = []
+        session.record = { kind, fields in
+            if kind == "voice_tool_feedback", let reason = fields["waiting_for"] as? String { waitingFor.append(reason) }
+        }
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.microphoneActivity(speechSeconds: 0.2, quietSeconds: 0)
+        try #require(session.hearing)
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        #expect(session.toolFeedbackNotice != nil)
+        try #require(voice.spoken.isEmpty, "an actual receipt must not start over incoming speech")
+        #expect(waitingFor == ["incoming_input"])
+        session.microphoneActivity(speechSeconds: 0, quietSeconds: 0.5)
+        try await wait { voice.spoken.count == 1 }
+        #expect(!session.hearing && session.modelRequests == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func aToolReceiptWaitsForTheVoiceSampleInsteadOfStoppingIt() async throws {
+        let sample = VoiceSpeakerDouble()
+        let (session, _, voice, wire) = try setup(makeSpeaker: { _ in sample })
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.preview.play(.init(engine: .system, voice: ""), configuration: session.configuration, language: .en)
+        let sampleID = try #require(sample.spoken.first?.1)
+        let stops = sample.stops
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        #expect(session.preview.playing != nil && sample.stops == stops)
+        try #require(voice.spoken.isEmpty, "the sample keeps its voice until its own completion")
+        sample.finished?(sampleID)
+        try await wait { voice.spoken.count == 1 }
+        #expect(session.preview.playing == nil && session.modelRequests == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func anUnfinishedRecognizedTurnKeepsAReceiptQueuedEvenAfterEnergyGoesQuiet() async throws {
+        let (session, _, voice, wire) = try setup()
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.heardQuiet(for: 0) // Enable the same utterance-assembly path as live microphone frames.
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.microphoneActivity(speechSeconds: 0.2, quietSeconds: 0)
+        session.receive(heard(812, "Explain the synthetic result", final: false))
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        session.microphoneActivity(speechSeconds: 0, quietSeconds: 1.2)
+        #expect(session.hearing && voice.spoken.isEmpty && session.toolFeedbackNotice != nil)
+        #expect(session.modelRequests == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test(arguments: ["mute", "duplex"]) func closingInputReleasesAReceiptHeldOnlyByEnergy(mode: String) async throws {
+        let (session, _, voice, wire) = try setup()
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        try await wait { session.ready }
+        session.setDuplexListening(true)
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.microphoneActivity(speechSeconds: 0.2, quietSeconds: 0)
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        try #require(voice.spoken.isEmpty)
+        if mode == "mute" { session.setMicrophoneMuted(true) } else { session.setDuplexListening(false) }
+        try await wait { voice.spoken.count == 1 }
+        #expect(!session.hearing && session.modelRequests == 1)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func stoppingAtSampleCompletionDoesNotReleaseQueuedSpeech() async throws {
+        let sample = VoiceSpeakerDouble()
+        let (session, _, voice, wire) = try setup(makeSpeaker: { _ in sample })
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.preview.play(.init(engine: .system, voice: ""), configuration: session.configuration, language: .en)
+        let sampleID = try #require(sample.spoken.first?.1)
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        try #require(voice.spoken.isEmpty)
+        sample.finished?(sampleID)
+        session.stop()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(voice.spoken.isEmpty && !session.active)
+        #expect(await wire.calls == 1)
+    }
+
+    @Test func sampleCompletionDuringIncomingSpeechKeepsTheReceiptQueued() async throws {
+        let sample = VoiceSpeakerDouble()
+        let (session, _, voice, wire) = try setup(makeSpeaker: { _ in sample })
+        defer { session.stop(); Task { await wire.releaseResult() } }
+        try await wait { session.ready }
+        session.submit("Turn on the synthetic lamp.")
+        try await wait { session.pending.count == 1 && !session.thinking }
+        await wire.holdResult()
+        session.decide(try #require(session.pending.first), allow: true)
+        session.preview.play(.init(engine: .system, voice: ""), configuration: session.configuration, language: .en)
+        let sampleID = try #require(sample.spoken.first?.1)
+        await wire.releaseResult()
+        try await wait { session.state.operations.first?.state.isFinal == true }
+        session.setDuplexListening(true)
+        session.microphoneActivity(speechSeconds: 0.2, quietSeconds: 0)
+        sample.finished?(sampleID) // Energy alone does not authorize interrupting the sample.
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(session.preview.playing == nil && session.hearing && voice.spoken.isEmpty)
+        session.microphoneActivity(speechSeconds: 0, quietSeconds: 0.5)
+        try await wait { voice.spoken.count == 1 }
+        #expect(session.modelRequests == 1)
         #expect(await wire.calls == 1)
     }
 

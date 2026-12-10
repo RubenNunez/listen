@@ -276,7 +276,15 @@ final class VoiceAssistantSession {
             system: system.id, systemSnapshot: HarnessJSON.hash(Data((system.configuration ?? SystemConfig()).json.utf8))))
         connectSpeaker()
         // The end of a sample is treated like the end of a reply: its tail is not heard as a turn.
-        preview.ended = { [weak self] in self?.settlePlayback() }
+        preview.ended = { [weak self] in
+            self?.settlePlayback()
+            // stop(), interruption and voice replacement can end the sample synchronously.
+            // Let that caller finish changing lifecycle state before releasing queued output.
+            Task { [weak self] in
+                self?.drainWorkReplies()
+                self?.drainToolReports()
+            }
+        }
     }
 
     private func connectSpeaker() {
@@ -397,7 +405,11 @@ final class VoiceAssistantSession {
 
     func setDuplexListening(_ enabled: Bool) {
         listensWhileSpeaking = enabled
-        if !enabled { inputSpeaking = false }
+        if !enabled {
+            inputSpeaking = false
+            hearing = !turn.isEmpty
+            drainWorkReplies(); drainToolReports()
+        }
     }
 
     /// Energy keeps an incoming turn open, but does not establish who made the sound.
@@ -405,6 +417,7 @@ final class VoiceAssistantSession {
     /// partials), rather than cutting out after any two loud microphone frames.
     func microphoneActivity(speechSeconds: Double, quietSeconds: Double) {
         guard listensWhileSpeaking, active, !paused, !microphoneMuted else { return }
+        let wasHearing = hearing
         if quietSeconds >= 0.3 { inputSpeaking = false }
         if speechSeconds >= 0.2 {
             let onset = !inputSpeaking
@@ -423,6 +436,7 @@ final class VoiceAssistantSession {
             }
         }
         hearing = inputSpeaking || !turn.isEmpty
+        if wasHearing && !hearing { drainWorkReplies(); drainToolReports() }
     }
 
     private func yieldToRecognizedSpeech(source: String) {
@@ -958,6 +972,7 @@ final class VoiceAssistantSession {
         finishing = nil
         inputSpeaking = false
         hearing = false
+        drainWorkReplies(); drainToolReports()
         return microphoneSealID
     }
 
@@ -1159,7 +1174,10 @@ final class VoiceAssistantSession {
                 // A late result must not replace the current answer or its opening.
                 toolFeedbackNotice = text
                 waitingToolReports.append((text, detail, request))
-                record?("voice_tool_feedback", ["state": "queued", "operation": id.rawValue])
+                var feedback: [String: Any] = ["state": "queued", "operation": id.rawValue]
+                if hearing { feedback["waiting_for"] = "incoming_input" }
+                else if preview.playing != nil { feedback["waiting_for"] = "voice_sample" }
+                record?("voice_tool_feedback", feedback)
                 drainToolReports()
             case .beginCapture, .endCapture, .enqueueAudio: break // Shared SessionModel owns the audio lifecycle.
             }
@@ -1190,7 +1208,8 @@ final class VoiceAssistantSession {
     }
 
     private func drainToolReports() {
-        guard active, !paused, !thinking, !speaking, spoken == nil, acknowledgement == nil else { return }
+        guard active, !paused, !thinking, !speaking, !hearing, preview.playing == nil,
+              spoken == nil, acknowledgement == nil else { return }
         while !waitingToolReports.isEmpty {
             let next = waitingToolReports.removeFirst()
             var fields: [String: Any] = ["state": "dequeued", "remaining": waitingToolReports.count]
@@ -2054,7 +2073,8 @@ final class VoiceAssistantSession {
     }
 
     private func drainWorkReplies() {
-        guard active, !paused, !speaking, spoken == nil, acknowledgement == nil, !hearing else { return }
+        guard active, !paused, !speaking, spoken == nil, acknowledgement == nil,
+              !hearing, preview.playing == nil else { return }
         while !waitingWorkReplies.isEmpty {
             let next = waitingWorkReplies.removeFirst()
             guard let root = state.response(next.root), root.status != .interrupted && root.status != .stopped else { continue }
