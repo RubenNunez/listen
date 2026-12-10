@@ -135,6 +135,9 @@ final class VoiceAssistantSession {
     /// The response an acknowledgement was decided for, said or not: one per reply.
     @ObservationIgnored private var acknowledged: ConversationResponseID?
     @ObservationIgnored private var acknowledgementTimer: Task<Void, Never>?
+    /// One local pending notice per continuous batch of approved, dispatched tools.
+    @ObservationIgnored private var toolAcknowledgementTimer: Task<Void, Never>?
+    @ObservationIgnored private var toolAcknowledged = false
     /// The acknowledgement at the voice: its own utterance, and the response it stands in for.
     @ObservationIgnored private var acknowledgement: (id: ConversationResponseID, response: ConversationResponseID, kind: String, text: String)?
     @ObservationIgnored private var acknowledgementStarted = false
@@ -318,7 +321,7 @@ final class VoiceAssistantSession {
                 // Said. The search goes on, the microphone is given back, and a reply that
                 // waited for this starts now.
                 VoiceTiming.note("voice_acknowledgement", ["response": id.rawValue, "state": "finished"])
-                endAcknowledgement(stoppingVoice: false)
+                finishAcknowledgement()
                 return
             }
             guard self.spoken == id else { return }
@@ -348,7 +351,7 @@ final class VoiceAssistantSession {
             guard let self else { return }
             if acknowledgement?.id == id {
                 record?("voice_acknowledgement", ["response": id.rawValue, "state": "failed"])
-                endAcknowledgement(stoppingVoice: false)
+                finishAcknowledgement()
                 return
             }
             guard spoken == id else { return }
@@ -371,7 +374,7 @@ final class VoiceAssistantSession {
             if acknowledgement?.id == id {
                 // The voice gave up on it. The reply is not held back by that.
                 VoiceTiming.note("voice_acknowledgement", ["response": id.rawValue, "state": "failed"])
-                endAcknowledgement(stoppingVoice: false)
+                finishAcknowledgement()
                 return
             }
             guard spoken == id else { return }
@@ -882,6 +885,7 @@ final class VoiceAssistantSession {
         let live = state.responses.filter { $0.isLive && !protected.contains($0.id) }.map(\.id)
         for id in live { send(.interrupted(response: id)) }
         if !preservingScheduledWork { localSequences.removeAll() }
+        toolAcknowledgementTimer?.cancel(); toolAcknowledgementTimer = nil
         cancelResearch()
         speaker.stop()
         preview.stop()
@@ -994,7 +998,7 @@ final class VoiceAssistantSession {
 
     func setPaused(_ paused: Bool) {
         self.paused = paused
-        if !paused { drainWorkReplies(); drainToolReports() }
+        if !paused { drainWorkReplies(); drainToolReports(); scheduleToolAcknowledgement() }
         if paused {
             interrupt()
             turn.removeAll()
@@ -1109,6 +1113,7 @@ final class VoiceAssistantSession {
             case .dispatchOperation(let request, let grant):
                 guard let gateway else { continue }
                 record?("voice_operation", ["id": request.id.rawValue, "capability": request.capability.rawValue, "state": "dispatched"])
+                scheduleToolAcknowledgement()
                 let session = state.binding.session
                 Task {
                     let result = await gateway.dispatch(session: session, request: request, grant: grant)
@@ -1125,6 +1130,13 @@ final class VoiceAssistantSession {
                     }
                 }
             case .reportOperation(let id, let result):
+                if !waitingForTools {
+                    toolAcknowledgementTimer?.cancel(); toolAcknowledgementTimer = nil
+                    toolAcknowledged = false
+                    if acknowledgement?.kind == "tool_pending", !acknowledgementStarted {
+                        endAcknowledgement(stoppingVoice: true)
+                    }
+                }
                 if supersededReports.remove(id) != nil { scheduledOperations.remove(id); continue }
                 if coalescedOperations.remove(id) != nil { scheduledOperations.remove(id); continue }
                 if result.wasDispatched { observedToolVersion += 1 }
@@ -2393,6 +2405,25 @@ final class VoiceAssistantSession {
         language == .de ? "Ich schaue das nach." : "Let me look that up."
     }
 
+    private func scheduleToolAcknowledgement() {
+        guard active, !paused, configuration.speakReplies, waitingForTools,
+              !toolAcknowledged, toolAcknowledgementTimer == nil else { return }
+        let delay = acknowledgementDelay
+        toolAcknowledgementTimer = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            toolAcknowledgementTimer = nil
+            guard active, !paused, !hearing, !resolvingFollowup, waitingForTools,
+                  !speaking, spoken == nil, acknowledgement == nil,
+                  waitingToolReports.isEmpty, preview.playing == nil, !ThinkingCuePreview.shared.playing else { return }
+            toolAcknowledged = true
+            let operation = state.operations.first { $0.state == .dispatched }?.request.id
+            let response = ConversationResponseID("tool-wait.\(UUID().uuidString)")
+            record?("voice_tool_wait", ["state": "acknowledged", "operation": operation?.rawValue ?? ""])
+            beginAcknowledgement(response, text: localized("I'm on it.", "Ich kümmere mich darum."), kind: "tool_pending")
+        }
+    }
+
     /// Local bridge starts independently of the answer model and creates no extra
     /// inference request. Suppress tiny turns, repeated fillers and already arriving text.
     private func scheduleReaction(for response: ConversationResponseID, input: String) {
@@ -2449,6 +2480,10 @@ final class VoiceAssistantSession {
             record?("voice_acknowledgement", ["request_id": response.rawValue, "state": "skipped", "purpose": kind])
             return
         }
+        beginAcknowledgement(response, text: text, kind: kind)
+    }
+
+    private func beginAcknowledgement(_ response: ConversationResponseID, text: String, kind: String) {
         let id = ConversationResponseID("\(response.rawValue).acknowledgement")
         trace.response(id.rawValue, turn: nil, parent: response.rawValue, purpose: "acknowledgement")
         acknowledgement = (id, response, kind, text)
@@ -2484,7 +2519,7 @@ final class VoiceAssistantSession {
             acknowledgementTimer?.cancel()
             acknowledgementTimer = nil
         }
-        guard let current = acknowledgement, current.response == response else { return }
+        guard let current = acknowledgement, current.response == response || current.kind == "tool_pending" else { return }
         guard acknowledgementStarted else {
             VoiceTiming.note("voice_acknowledgement", ["response": current.id.rawValue, "state": "dropped for the reply"])
             endAcknowledgement(stoppingVoice: true)
@@ -2503,6 +2538,14 @@ final class VoiceAssistantSession {
             try await Task.sleep(for: .milliseconds(20))
         }
         try Task.checkCancellation()
+    }
+
+    /// A real tool result can arrive during this local notice with no model task left
+    /// to drain it. Only voice callbacks drain here; interruption and stop never do.
+    private func finishAcknowledgement() {
+        let toolPending = acknowledgement?.kind == "tool_pending"
+        endAcknowledgement(stoppingVoice: false)
+        if toolPending { drainWorkReplies(); drainToolReports() }
     }
 
     /// Ends the acknowledgement, heard to its end or not, and lets a waiting reply go on.
